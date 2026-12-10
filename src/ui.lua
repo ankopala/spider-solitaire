@@ -107,12 +107,27 @@ function M.drawButton(b, hot, active, alpha, checked)
       love.graphics.rectangle("fill", b.x + b.w - 36, b.y + b.h / 2 - 6, 12, 12, 3, 3)
     end
   else
-    local f = render.font("small")
+    local f  = render.font("small")
+    local ft = render.font("tiny")
+
+    -- 副标题（M21）：主菜单的 Continue 需要一行小字说明"这局是什么样"。
+    -- 算法与上面的 option 分支一致 —— 两行整体居中，单行时 total 就是行高，
+    -- 落点与老版本逐像素相同，所以已有的按钮不会被这次改动挪位。
+    local total = f:getHeight() + (b.sub and ft:getHeight() or 0)
+    local ty    = b.y + math.floor((b.h - total) / 2)
+
     local tw = f:getWidth(b.label)
-    local th = f:getHeight()
     setColor(txt, alpha)
     love.graphics.setFont(f)
-    love.graphics.print(b.label, b.x + (b.w - tw) / 2, b.y + (b.h - th) / 2)
+    love.graphics.print(b.label, b.x + (b.w - tw) / 2, ty)
+
+    if b.sub then
+      -- 悬停时底色变亮、字变深，小字也要跟着加深，否则会糊成一片
+      setColor(txt, (hot and 0.75 or 0.68) * alpha)
+      love.graphics.setFont(ft)
+      local sw = ft:getWidth(b.sub)
+      love.graphics.print(b.sub, b.x + (b.w - sw) / 2, ty + f:getHeight())
+    end
   end
 
   setColor(COLOR.text)          -- 复位，别让半透明/深色渗到后面的绘制

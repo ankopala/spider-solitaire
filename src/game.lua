@@ -345,6 +345,36 @@ function M.snapshot(g)
   return s
 end
 
+-- 从自动存档恢复一局（M21）。
+--
+-- 【为什么先发一次牌，再把牌桌盖上去】
+--   认输面板的 "Restart this deal" 要回到这一局的开局，而存档里没存开局。
+--   (seed, difficulty) 才是那一局的身份：用同一个种子重发一次，拿到的 initial
+--   恰好就是它的开局，所以存档只要 640 字节而不是两副牌。
+--   ⚠ 这依赖洗牌算法不变 —— tests/savegame_smoke.lua 里有一条断言盯着它，
+--     哪天 deck.lua 换了洗牌，那条会立刻红，而不是让玩家的 "Restart" 悄悄换成别的牌。
+--
+-- 【为什么不恢复撤销栈 / 选中态 / 动画】
+--   它们是"这次会话里发生的事"，跨进程搬回来会让玩家撤销回到退出之前；
+--   而且 history 最多 100 份深拷贝，落盘就是 100 倍体积。
+function M.fromSave(state, rng)
+  if type(state) ~= "table" then return nil end
+
+  local g = M.new(state.difficulty, rng, state.seed)
+
+  g.tableau     = state.tableau
+  g.stock       = state.stock
+  g.foundations = state.foundations
+  g.score       = state.score
+  g.moves       = state.moves
+
+  -- game.new 往 g.events 里塞了一条"开局发牌"。恢复不是开局 ——
+  -- 牌本来就该在桌上躺着，不该再来一次 1.15 秒的落牌动画。
+  g.events  = {}
+  g.history = {}
+  return g
+end
+
 -- 压栈
 function M.pushHistory(g)
   if not g.history then g.history = {} end

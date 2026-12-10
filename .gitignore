@@ -4,7 +4,7 @@
 ._*
 
 # ---- 构建产物 ----
-# 由源码打包生成（见 .workbuddy/docs/PACKAGING.md），随时可重建；
+# 由源码打包生成（见 README 的 Build a .love），随时可重建；
 # 对外发布请挂 GitHub Releases，不要把 436K 的二进制塞进仓库历史
 dist/
 *.love
@@ -17,7 +17,8 @@ dist/
 .vscode/
 
 # ---- LÖVE 存档 ----
-# 正常落在 ~/Library/Application Support/LOVE/spider/settings.txt，
-# 但在项目目录内启动、或改过 t.identity 时可能落到本地。里面是个人分数与胜率。
+# 正常落在 ~/Library/Application Support/LOVE/spider/，但在项目目录内启动、
+# 或改过 t.identity 时可能落到本地。里面是个人分数、胜率，以及正打到一半的牌局。
 settings.txt
+save.txt
 *.tmp

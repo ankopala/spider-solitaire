@@ -19,8 +19,10 @@ end
 local const        = require("const")
 local animMod      = require("src.anim")
 local game         = require("src.game")
+local hint         = require("src.hint")
 local layout       = require("src.layout")
 local persist      = require("src.persist")
+local savegameMod  = require("src.savegame")
 local seedMod      = require("src.seed")
 local text         = require("src.text")
 local statemachine = require("src.statemachine")
@@ -87,6 +89,15 @@ local function makeCtx(difficulty, seed)
     is = function(_, name) return false end,
   }
   ctx.quit = function() ctx.log[#ctx.log + 1] = "quit" end
+
+  -- M21：自动存档的假 store（和 main.lua 里的 saveStore 同形状）。
+  -- 每个 ctx 各带一份，断言"这一局写了多少次盘"才不会被别的局串味。
+  local save = { text = nil, writes = 0, removes = 0 }
+  save.read   = function() return save.text end
+  save.write  = function(s) save.text = s; save.writes = save.writes + 1; return true end
+  save.remove = function() save.text = nil; save.removes = save.removes + 1; return true end
+  ctx.saveStore = save
+
   return ctx
 end
 
@@ -1259,6 +1270,150 @@ plR:enter({ resume = true })          -- 从认输面板 Keep playing 回来
 check("resume 不清 devWin（牌局没换）", plR.devWin ~= nil)
 plR:enter()                            -- 真正开新局
 check("enter 开新局清 devWin", plR.devWin == nil)
+
+-- ===== 15. 自动存档 + 菜单 Continue（M21）=====
+section("15. 自动存档：每步落盘 / 赢时清档 / 菜单 Continue")
+
+local ctxA = makeCtx(4, 777001)
+local plA  = playing.new(ctxA)
+plA:enter()
+
+check("新局进入就落盘（刚开局就崩也能接着玩）", ctxA.saveStore.text ~= nil)
+
+local savedStart = savegameMod.load(ctxA.saveStore)
+check("落盘内容能被读回", savedStart ~= nil)
+check("存档里是这一局的种子", savedStart and savedStart.seed == plA.g.seed)
+check("存档里是这一局的难度", savedStart and savedStart.difficulty == 4)
+check("存档里是开局分数", savedStart and savedStart.score == const.SCORE_START)
+
+-- 用 hint 找一步真牌，然后用真实的鼠标事件走掉（不直接调 game.tryMove，
+-- 否则测不到 playing 里的落盘钩子）
+local function clickCard(st, col, index)
+  local cx = const.colX(col) + const.CARD_W / 2
+  local cy = layout.cardY(st.g.tableau[col], index) + 12
+  st:mousepressed(cx, cy, 1)
+  st:mousereleased(cx, cy, 1)
+end
+
+local mv = hint.findMove(plA.g)
+check("开局至少有一手可走（否则下面测不了）", mv ~= nil)
+
+local movesBefore = plA.g.moves
+local writesBefore = ctxA.saveStore.writes
+
+if mv then
+  clickCard(plA, mv.from, mv.index)
+  clickCard(plA, mv.to, #plA.g.tableau[mv.to])
+end
+
+check("真的走了一步", plA.g.moves == movesBefore + 1)
+check("走一步写了盘", ctxA.saveStore.writes > writesBefore)
+check("存的是走完之后的局面",
+  savegameMod.load(ctxA.saveStore).moves == plA.g.moves)
+
+-- 撤销：存盘要跟着退回去，而不是留着"撤销前"的样子
+local movesAfterMove = plA.g.moves
+plA:keypressed("z")
+check("Z 撤了一步", plA.g.moves == movesAfterMove - 1)
+check("撤销后存档也是撤完的样子",
+  savegameMod.load(ctxA.saveStore).moves == plA.g.moves)
+
+-- 不改牌的操作（点桌外空白）不该重复写盘
+local writesIdle = ctxA.saveStore.writes
+plA:mousepressed(8, 8, 1)
+plA:mousereleased(8, 8, 1)
+check("没动牌的操作不重复写盘", ctxA.saveStore.writes == writesIdle)
+
+-- 从存档接着玩
+local savedMid = savegameMod.load(ctxA.saveStore)
+local ctxB = makeCtx(4, 999)
+local plB  = playing.new(ctxB)
+plB:enter({ saved = savedMid })
+
+check("恢复后步数一致", plB.g.moves == savedMid.moves)
+check("恢复后分数一致", plB.g.score == savedMid.score)
+check("恢复后没有撤销历史（退出前的不带回来）", game.undoDepth(plB.g) == 0)
+check("恢复后沿用存档里的难度", plB.g.difficulty == 4)
+check("恢复后 ctx.lastSeed 指向这一局", ctxB.lastSeed == savedMid.seed)
+check("恢复后立刻落盘（Continue 之后又崩也还在）", ctxB.saveStore.text ~= nil)
+
+-- 赢：这局结束了，菜单不该再给一个 "Continue"
+local ctxC = makeCtx(4, 555)
+local plC  = playing.new(ctxC)
+plC:enter()
+check("赢之前有存档", ctxC.saveStore.text ~= nil)
+plC:devMakeWon()
+plC.resultRecorded = false        -- dev 造局刻意关掉的记账闸，这里要真的记一次
+plC:update(0.01)                  -- recordWin 在 update 里跑
+check("赢了之后存档被清掉", ctxC.saveStore.text == nil)
+check("赢了之后 remove 被调过", ctxC.saveStore.removes >= 1)
+check("赢了之后 autosave 不会把清掉的档写回来", (function()
+  local w = ctxC.saveStore.writes
+  plC:autosave()
+  return ctxC.saveStore.writes == w and ctxC.saveStore.text == nil
+end)())
+
+-- 从离开面板回菜单：不清档（玩家自己选"先挂着"）
+local ctxD = makeCtx(4, 13579)
+local plD  = playing.new(ctxD)
+plD:enter()
+local kept = ctxD.saveStore.text
+plD:requestLeave()
+local lvD = leaveState.new(ctxD)
+lvD:enter({ game = plD.g })
+ctxD.log = {}
+lvD:activate(lvD.idxMenu)
+check("从面板回菜单不清档", ctxD.saveStore.text == kept)
+check("回菜单后存档还能读", savegameMod.load(ctxD.saveStore) ~= nil)
+
+-- ===== 15b. 菜单：有存档才出现 Continue =====
+section("15b. 菜单 Continue：有存档才出现，副标题写明是哪一局")
+
+local ctxM = makeCtx(4, 246810)
+ctxM.pendingSave = { seed = 1234567890, difficulty = 2, moves = 37 }
+local mMenu = menu.new(ctxM)
+mMenu:enter()
+
+check("有存档时菜单 4 项", #mMenu.buttons == 4)
+check("第一项是 Continue", mMenu.buttons[1].label == text.menu_continue)
+check("Continue 带副标题", mMenu.buttons[1].sub ~= nil)
+check("副标题写明难度和步数",
+  mMenu.buttons[1].sub == string.format(text.menu_continue_sub, text.suitCount(2), 37))
+check("有存档时 Continue 是主按钮、Start 不是",
+  mMenu.buttons[1].primary == true and mMenu.buttons[2].primary == false)
+check("Continue 排在 Start 上面", mMenu.buttons[1].y < mMenu.buttons[2].y)
+check("四项都在顶栏下面、提示行上面",
+  mMenu.buttons[1].y > 280
+  and mMenu.buttons[4].y + mMenu.buttons[4].h < 636)
+
+ctxM.log = {}
+mMenu:mousepressed(mMenu.buttons[1].x + 5, mMenu.buttons[1].y + 5, 1)
+check("点 Continue → playing", lastLog(ctxM) == "playing")
+check("Continue 把存档递给 playing",
+  ctxM.lastArg ~= nil and ctxM.lastArg.saved ~= nil
+  and ctxM.lastArg.saved.moves == 37)
+check("递过去之后从 ctx 上摘掉（避免读到自己刚覆盖的那份）",
+  ctxM.pendingSave == nil)
+
+-- 没有存档：回到三项，Start 重新变成主按钮
+local ctxM2 = makeCtx(4, 111)
+local mMenu2 = menu.new(ctxM2)
+mMenu2:enter()
+check("没有存档时菜单 3 项", #mMenu2.buttons == 3)
+check("没有存档时第一项是 Start", mMenu2.buttons[1].label == text.start_game)
+check("没有存档时 Start 是主按钮", mMenu2.buttons[1].primary == true)
+check("没有存档时没有任何按钮带副标题",
+  mMenu2.buttons[1].sub == nil and mMenu2.buttons[2].sub == nil)
+
+-- 存档在菜单打开期间被清掉（赢了）：重建后焦点不能指向不存在的按钮
+ctxM.pendingSave = { seed = 1, difficulty = 1, moves = 0 }
+mMenu:build()
+check("重建后 4 项", #mMenu.buttons == 4)
+mMenu.focus = 4
+ctxM.pendingSave = nil
+mMenu:build()
+check("存档消失后焦点夹回最后一项", mMenu.focus == 3)
+check("重建后 3 项", #mMenu.buttons == 3)
 
 -- 汇总
 print("")

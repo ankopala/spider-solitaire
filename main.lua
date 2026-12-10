@@ -10,6 +10,7 @@
 local const        = require("const")
 local persist      = require("src.persist")
 local render       = require("src.render")
+local savegame     = require("src.savegame")
 local seed         = require("src.seed")     -- 纯逻辑：种子的取值范围只在那边定义
 local statemachine = require("src.statemachine")
 
@@ -88,6 +89,18 @@ function love.load()
     end,
   }
 
+  -- 自动存档的读写口（M21）：存的是"正在进行的这一局"。
+  -- 和 settings.txt 同一套注入思路 —— savegame.lua 不认识 love，校验逻辑能在终端测。
+  -- 文件落在同一个目录：~/Library/Application Support/LOVE/spider/save.txt
+  local saveStore = {
+    read = function()
+      if not love.filesystem.getInfo(savegame.FILE) then return nil end
+      return love.filesystem.read(savegame.FILE)
+    end,
+    write  = function(s) return love.filesystem.write(savegame.FILE, s) end,
+    remove = function() return love.filesystem.remove(savegame.FILE) end,
+  }
+
   -- ===== 开发调试开关（M13）=====
   -- 用 == "1" 而不是"非空即真"：SPIDER_DEV=0 必须是关，否则"我明明关掉了"会变灵异事件。
   --
@@ -107,6 +120,7 @@ function love.load()
     newRng   = newRng,                            -- 种子 -> rng(n) 闭包
     quit     = function() love.event.quit() end,
     store    = fileStore,
+    saveStore = saveStore,                        -- M21：当前这一局的自动存档
 
     -- 剪贴板（M19）：面板上的种子可以一键复制，种子屏可以 Cmd+V 粘贴。
     -- 和 quit / makeSeed 一样注入 —— 状态层的 mousepressed / keypressed 里
@@ -117,6 +131,11 @@ function love.load()
 
   -- 设置一改就落盘。放在这里而不是 settings.lua 里，因为只有 main 认识 love。
   ctx.saveSettings = function() persist.save(ctx.settings, fileStore) end
+
+  -- 菜单要知道"有没有存档"才会画 Continue（M21）。
+  -- 只在启动时和每次进菜单时读一次，不是每帧 —— menu:enter() 调 ctx.reloadSave()。
+  ctx.pendingSave = savegame.load(saveStore)
+  ctx.reloadSave  = function() ctx.pendingSave = savegame.load(saveStore) end
 
   sm = statemachine.new({}, ctx)
   ctx.sm = sm                                     -- 状态通过 ctx.sm:set(...) 跳转
@@ -138,6 +157,7 @@ function love.load()
   print("  H = ask for a hint (settings picks auto notice vs. a Hint button)")
   print("  Resign (top right) = give up: restart the same deal, or deal a fresh one")
   print("  menu > Play a seed = replay a deal from its 10-digit seed")
+  print("  menu > Continue = pick up the deal you left off (saved on every move)")
   print("  Esc = deselect / leave the table (asks first)    R = redeal    D = dump    F1 = debug overlay")
 
   -- 调试键只在开了开关时才提。正常启动一个字都不多 —— 这一段和玩家无关。

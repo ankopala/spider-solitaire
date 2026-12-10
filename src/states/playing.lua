@@ -22,6 +22,7 @@ local hint   = require("src.hint")
 local layout  = require("src.layout")
 local persist = require("src.persist")
 local render  = require("src.render")
+local savegame = require("src.savegame")
 local text   = require("src.text")
 
 local M = {}
@@ -151,13 +152,33 @@ function M.new(ctx)
     self:invalidateHintList()
 
     if not (opts and opts.resume) or not self.g then
-      -- opts.seed：从种子屏进来时带着一个指定种子；否则现抽一个
-      self.g = newDeal(self.ctx, opts and opts.seed)
+      if opts and opts.saved then
+        -- 接着上次那一局（M21）。savegame 已经把坏档挡在外面了，
+        -- 但这里仍然要兜一层：万一 fromSave 失败，宁可发一副新牌，
+        -- 也不能让玩家停在"没有牌桌"的空屏上。
+        self.g = game.fromSave(opts.saved, self.ctx.newRng(opts.saved.seed))
+        if self.g then
+          self.ctx.lastSeed     = opts.saved.seed
+          self.ctx.lastSeedDiff = opts.saved.difficulty
+          print(string.format("[state] playing (resumed: moves=%d, score=%d, seed=%s)",
+            self.g.moves, self.g.score, tostring(self.g.seed)))
+        else
+          self.g = newDeal(self.ctx)
+        end
+      else
+        -- opts.seed：从种子屏进来时带着一个指定种子；否则现抽一个
+        self.g = newDeal(self.ctx, opts and opts.seed)
+      end
       -- 新的一局：允许记一次结果（赢 / 认输各一次）
       self.resultRecorded = false
       self.winBest, self.winIsNew = nil, nil
       self.devWin = nil          -- 调试假的结算数据不能漏到下一局
     end
+
+    -- 不管是新局、恢复、还是从面板回到牌桌，都立刻把当前状态落盘一次：
+    -- "刚开局就崩"和"刚 Restart 就崩"都得能接着玩。
+    self.saveText = nil
+    self:autosave()
 
     print(string.format("[state] playing (difficulty=%d, stock=%d, hints=%s)",
       self.ctx.settings.difficulty, #self.g.stock, self.ctx.settings.hintMode or "auto"))
@@ -195,6 +216,30 @@ function M.new(ctx)
       self.hint = nil                 -- 旧高亮指向的牌可能已经不在原位了
       self:invalidateHintList()
     end
+  end
+
+  -- ===== 自动存档（M21）=====
+  --
+  -- 每变一次牌桌就把当前这一局整份覆盖写一遍：窗口被强关、游戏崩了、机器重启，
+  -- 下次启动菜单上都会多一项 Continue。
+  --
+  -- 【为什么先编码再比较，而不是维护一个脏标记】
+  --   选中 / 取消选中 / 点了桌外空白都不改牌，但都会走到这些钩子里。
+  --   编码一次是 104 张牌拼字符串（几十微秒），和上次的文本一比就知道有没有变 ——
+  --   比"自己记住哪里该标脏"少一大类漏标的 bug。
+  --
+  -- 【为什么赢了的局不写】
+  --   赢了这局就结束了，菜单上再来一个 "Continue" 会把人送回一副已经收完的牌。
+  --   recordWin 里会主动清档；这里再加一道闸，防的是"清完又被写回来"。
+  function s:autosave()
+    if not self.g then return end
+    if game.isWon(self.g) then return end
+
+    local text = savegame.encode(self.g)
+    if not text or text == self.saveText then return end
+
+    self.saveText = text
+    savegame.write(text, self.ctx.saveStore)
   end
 
   -- 主动要一次提示：高亮答案，什么都不改牌局。
@@ -464,6 +509,13 @@ function M.new(ctx)
     self.winBest, self.winIsNew = best, isNew
 
     if self.ctx.saveSettings then self.ctx.saveSettings() end
+
+    -- 这一局有结果了：清掉自动存档（M21）。菜单上不该再出现 "Continue"，
+    -- 否则点进去是一副已经收完的牌桌。saveText 也要清：留着的话，
+    -- 下一次 autosave 会以为"内容没变"而跳过，反而写不进去新局。
+    savegame.clear(self.ctx.saveStore)
+    self.saveText = nil
+
     return true
   end
 
@@ -567,6 +619,7 @@ function M.new(ctx)
     local movesBefore = g.moves
     local msg = game.clickAt(g, x, y)
     self:afterBoardOp(movesBefore)          -- 真的动了牌才作废候选列表
+    self:autosave()                         -- 牌桌变了就落盘（没变不会重复写）
     if msg and msg ~= "" then print("[click] " .. msg) end
 
     -- 这一下如果点成了「选中一组牌」，就进入"可拖"状态。
@@ -616,6 +669,7 @@ function M.new(ctx)
         local movesBefore = self.g.moves
         local msg = game.dropAt(self.g, rel)
         self:afterBoardOp(movesBefore)      -- 拖拽落点也算牌桌变化
+        self:autosave()
         if msg and msg ~= "" then print("[drag] " .. msg) end
       end
       return
@@ -625,6 +679,7 @@ function M.new(ctx)
       local movesBefore = self.g.moves
       local msg = game.dropAt(self.g, rel)
       self:afterBoardOp(movesBefore)        -- 点选后落点，同款
+      self:autosave()
       if msg and msg ~= "" then print("[drag] " .. msg) end
     end
   end
@@ -704,6 +759,7 @@ function M.new(ctx)
       self:invalidateHintList()
       print(string.format("[key] re-dealt (seed=%s, stock=%d)",
         tostring(self.g.seed), #self.g.stock))
+      self:autosave()                 -- 旧局被覆盖：退出后 Continue 是这一副新牌
     elseif key == "z" or key == "u" then
       -- Ctrl+Z 也会走到这里：main.lua 只转发 key，不转发修饰键。
       -- 这里也不吃修饰键的状态 —— 游戏里没有文本输入，单独的 z 不会和别的东西冲突。
@@ -713,6 +769,7 @@ function M.new(ctx)
       self.hintDirty = true
       self:invalidateHintList()
       if msg and msg ~= "" then print("[undo] " .. msg) end
+      self:autosave()                 -- 撤销也是一步：退出后接着的应该是撤完的样子
     elseif key == "h" then
       -- 要一次提示。两种模式都有效：auto 是"它自己会说"，button 是"问了才说"。
       self:requestHint()

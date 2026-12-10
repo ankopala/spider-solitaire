@@ -21,6 +21,14 @@ M.menu_seed_btn = "Play a seed"
 -- 菜单上那行"上一局的种子"。参数：种子字符串, 难度文案
 M.menu_seed     = "last seed %s  (%s)"
 
+-- ===== 自动存档（M21）=====
+-- 有存档时菜单第一项：接着上次那一局。
+-- "Continue" 比 "Resume" 短，和下面的 "Start"（开新局）也拉得开距离。
+M.menu_continue     = "Continue"
+-- 副标题。参数：难度文案, 步数 —— 只放能一眼认出"是哪一局"的两件事。
+-- 长度控制：按钮 340 宽、tiny 字号，这行最多约 220px，别再往里加字段。
+M.menu_continue_sub = "%s  -  %d moves"
+
 -- ===== 设置（难度 + 提示方式）=====
 M.settings_title = "Settings"
 M.settings_hint  = "difficulty, and how much the game helps you"
