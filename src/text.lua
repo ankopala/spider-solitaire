@@ -149,13 +149,15 @@ M.copy_done = "Copied"
 -- 它有自己的方框 + 复制按钮，这句只剩"后果"）。
 
 -- ===== 离开牌桌（M15）=====
--- 和认输面板的区别只有一句话：Esc 离开【不记账】。文案必须把这句说出来，
--- 否则玩家会以为"走了也算一局"，下次不敢按。
--- 三个出口都不许调 persist.recordResult —— 全项目唯一的记账点在 resign 的 New deal。
+-- 和认输面板的区别本来只有一句话：Esc 离开【不记账】。
+-- M22 起这一屏多了 New deal —— 它是"放弃这一局"的出口，必须和认输面板的
+-- New deal 记同一笔账（games+1 / wins+0），否则按 Esc 再点 New deal 就成了免罚认输，
+-- 认输面板形同虚设。所以说明句不能再说"什么都不记"，要写出这个例外。
 M.leave_title   = "Leave the table?"
-M.leave_lede    = "leave this deal - nothing is scored"
+M.leave_lede    = "nothing here is scored unless you start a new deal"
 M.leave_keep    = { name = "Keep playing",      sub = "back to the table" }
 M.leave_restart = { name = "Restart this deal", sub = "the same 104 cards, laid out the same way" }
+M.leave_new     = { name = "New deal",          sub = "a fresh shuffle - this one counts as a loss" }
 M.leave_menu    = { name = "Main menu",         sub = "the deal ends - nothing is scored" }
 
 return M

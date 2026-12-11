@@ -522,7 +522,8 @@ function M.new(ctx)
   -- ===== 离开确认（M15）=====
   --
   -- 唯一的"我要走了"入口：清掉手上的拖拽/按下状态，把牌局交给 leave 面板。
-  -- 面板的三个出口都不记账（Esc 离开从来不算输），和 resign 的 New deal 是两回事。
+  -- 面板的四个出口里只有 New deal 记账（M22），其余三个不动统计：
+  -- Esc 离开本身从来不算输。
   --
   -- ⚠ 调用之后必须立刻 return：sm:set 是【同步】的，它会在本函数返回前跑完
   --   playing:leave（recordWin，幂等）和 leave:enter。之后再碰 self / self.g
@@ -742,7 +743,7 @@ function M.new(ctx)
         self.drag = nil
         print("[key] deselect")
       else
-        -- M15：不再直接回菜单，先问一句（面板三个出口都不记账）
+        -- M15：不再直接回菜单，先问一句（面板的 Keep / Restart / Menu 都不记账）
         self:requestLeave()
         return                     -- sm:set 是同步的，之后不许再碰 self / g
       end

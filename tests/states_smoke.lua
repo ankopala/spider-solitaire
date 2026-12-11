@@ -670,7 +670,7 @@ check("左边界外不命中", layout.hitTestResign(const.RESIGN_X - 1,
   const.RESIGN_Y + 10) == false)
 
 -- ===== 8b. 离开确认（M15）=====
-section("8b. 离开确认：Esc 不再直接回菜单，三个出口全都不记账")
+section("8b. 离开确认：Esc 不再直接回菜单，四个出口里只有 New deal 记账")
 
 -- 真状态机 + 会数落盘次数的 ctx（不改 makeCtx —— 它故意没有 saveSettings）
 local function makeLeaveCtx()
@@ -707,12 +707,13 @@ lv9:keypressed("up")
 check("↑ 从第 1 项绕过顶端到 Main menu", lv9.focus == lv9.idxMenu)
 lv9:keypressed("down")
 check("↓ 从最后一项绕过底部回到 Keep playing", lv9.focus == lv9.idxKeep)
-for _ = 1, 3 do lv9:keypressed("down") end
-check("↓ 三次绕一圈回到 Keep playing", lv9.focus == lv9.idxKeep)
+for _ = 1, 4 do lv9:keypressed("down") end
+check("↓ 四次绕一圈回到 Keep playing", lv9.focus == lv9.idxKeep)
 
--- 两个面板长得几乎一样，但这里的 "3" 是最坏出口 —— 刻意不给数字快捷键
+-- 两个面板长得几乎一样，但这里的 "3" 是"记输开新局" —— 刻意不给数字快捷键
 lv9:keypressed("3")
-check("数字键 3 在离开面板里不直选（不会直接退出到菜单）", sm9:is("leave") == true)
+check("数字键 3 在离开面板里不直选（不会直接开新局）", sm9:is("leave") == true)
+lv9.focus = lv9.idxKeep
 lv9:keypressed("1")
 check("数字键 1 也不直选", sm9:is("leave") == true and lv9.focus == lv9.idxKeep)
 
@@ -745,9 +746,36 @@ sm9:mousepressed(mb9.x + mb9.w / 2, mb9.y + mb9.h / 2, 1)
 check("Main menu → menu", sm9:is("menu") == true)
 -- 记账表到现在本该完全没被碰过：recordResult 一次都没跑，所以连字段都不存在。
 -- 这比断言 "games[4] == 0" 更强 —— 后者分不清"记了 0 局"和"根本没记"。
-check("三个出口都没动过统计表（games 仍是 nil）", ctx9.settings.games == nil)
+check("没走 New deal 的三个出口都没动过统计表（games 仍是 nil）", ctx9.settings.games == nil)
 check("也没有记胜局（wins 仍是 nil）", ctx9.settings.wins == nil)
-check("三个出口一次都没落盘", ctx9.saves == 0)
+check("这三个出口一次都没落盘", ctx9.saves == 0)
+
+-- M22：New deal —— 放弃这一局、记一局败、开一副新牌。
+-- 记账口径必须和认输面板的 New deal 完全一致，否则按 Esc 再点 New deal 就是
+-- "免罚认输"，认输面板再也没人用。
+local ctxN = makeLeaveCtx()
+local smN  = statemachine.new({}, ctxN)
+ctxN.sm = smN
+smN.states.playing = playing.new(ctxN)
+smN.states.leave   = leaveState.new(ctxN)
+smN:set("playing")
+local gN = smN.states.playing.g
+
+smN:set("leave", { game = gN })
+local lvN = smN.states.leave
+check("New deal 排在 Main menu 之前（菜单始终垫底）", lvN.idxNew == lvN.idxMenu - 1)
+check("New deal 不是 primary（默认焦点仍是无害出口）", lvN.buttons[lvN.idxNew].primary ~= true)
+check("New deal 有独立的副标题（说清会记输）", type(text.leave_new.sub) == "string")
+
+local nb = lvN.buttons[lvN.idxNew]
+smN:mousepressed(nb.x + nb.w / 2, nb.y + nb.h / 2, 1)
+check("New deal → 回 playing", smN:is("playing") == true)
+check("New deal 记了一局败", ctxN.settings.games and ctxN.settings.games[4] == 1)
+check("New deal 没有记胜局", ctxN.settings.wins and (ctxN.settings.wins[4] or 0) == 0)
+check("New deal 记完立刻落盘", ctxN.saves == 1)
+check("New deal 不带 resume：换了一副牌", smN.states.playing.g ~= gN)
+check("New deal 换了新种子", smN.states.playing.g.seed ~= gN.seed)
+check("New deal 的新局是干净的（moves == 0）", smN.states.playing.g.moves == 0)
 
 -- 面板几何：用 s 上存的 px/py/pw/ph，不在测试里重抄 660/372
 local lvG = leaveState.new(ctx9)
@@ -758,13 +786,13 @@ for _, b in ipairs(lvG.buttons) do
      or b.x + b.w > lvG.px + lvG.pw
      or b.y + b.h > lvG.py + lvG.ph then inPanel = false end
 end
-check("三个按钮都在面板矩形内", inPanel)
+check("四个按钮都在面板矩形内", inPanel)
 
 local noOverlap = true
 for i = 1, #lvG.buttons - 1 do
   if lvG.buttons[i].y + lvG.buttons[i].h >= lvG.buttons[i + 1].y then noOverlap = false end
 end
-check("三个按钮互不重叠", noOverlap)
+check("四个按钮互不重叠", noOverlap)
 
 lvG:leave()
 check("离开面板时松掉牌局引用", lvG.g == nil)
@@ -859,7 +887,7 @@ check("控件整组在面板内", boxC.x >= lvC.px and boxC.x + boxC.w <= lvC.px
 check("复制按钮在种子方框右侧", boxC.btnX >= boxC.chipX + boxC.chipW)
 check("控件压不到第一个出口按钮", boxC.y + boxC.h <= lvC.buttons[1].y)
 check("控件两侧各留 ≥ 40px", boxC.w <= lvC.pw - 80)
-check("复制按钮不在焦点链里（出口仍是 3 项）", #lvC.buttons == 3)
+check("复制按钮不在焦点链里（出口仍是 4 项）", #lvC.buttons == 4)
 
 -- 方框是"值"，按钮才是"动作"：点方框不该动剪贴板
 smC:mousepressed(boxC.chipX + 10, boxC.y + boxC.h / 2, 1)

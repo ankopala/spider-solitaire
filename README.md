@@ -92,9 +92,11 @@ is in progress, *Continue* sits on top; *Start* always deals a fresh one.
 **Seed screen** — `0`–`9` type, `V` paste (`Cmd+V` / `Ctrl+V` work too),
 `Backspace` delete a digit, `Delete` clear, `Enter` deal, `Esc` back.
 
-**Panels** — `C` copies the seed on the Esc, Resign and win panels. `1` `2` `3`
-on the Resign panel: restart this deal / new deal / keep playing. `Enter` or `R`
-plays again from the win screen, `Esc` or `M` returns to the menu.
+**Panels** — `C` copies the seed on the Esc, Resign and win panels. The Esc panel
+offers keep playing / restart this deal / new deal / main menu; only *new deal*
+scores a loss, the other three leave the stats alone. `1` `2` `3` on the Resign
+panel: restart this deal / new deal / keep playing. `Enter` or `R` plays again
+from the win screen, `Esc` or `M` returns to the menu.
 
 ## Seeds
 
@@ -177,7 +179,7 @@ assets/fonts/       DejaVu Sans (under its own licence)
 
 ## Tests
 
-Eleven scripts, 1004 assertions, no framework:
+Eleven scripts, 1014 assertions, no framework:
 
 ```sh
 for f in tests/*_smoke.lua; do lua "$f"; done

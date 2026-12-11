@@ -1,36 +1,39 @@
 -- src/states/leave.lua —— 离开牌桌的确认面板（M15）
 --
 -- 为什么是独立状态，而不是给 resign.lua 加一个 mode 参数？
---   两个面板长得几乎一样，但【记账后果】正好相反：
---     resign 的 "New deal" 是"这一局有结论了"的失败出口 → games+1 / wins+0，
---                            全项目唯一调用 persist.recordResult(false) 的地方；
---     leave  的三个出口全部不计账 —— Esc 离开从来不算输。
---   合成一个文件，最自然的写法就是"公共收尾里看 mode 决定记不记账"，而 s:leave 两边都会跑：
---   一旦有人把 recordResult 挪进 s:leave，Esc 离开就开始偷偷记输，而且只有"打开过离开面板"
---   的用例才会露头。一屏一套出口，改错得改两处才会出事。
+--   两个面板长得几乎一样，但【记账后果】不同：
+--     resign 的 "New deal" 是"这一局有结论了"的失败出口 → games+1 / wins+0；
+--     leave 的 Keep / Restart / Main menu 全部不计账 —— Esc 离开从来不算输。
+--   M22 起 leave 也有了 New deal，它必须记同一笔账：否则玩家按 Esc → New deal
+--   就能免罚退出，认输面板再也不会有人用。这条"一个动作、两个入口、同一后果"
+--   正是不能合并成一个 mode 参数的原因 —— 合并后最自然的写法是"公共收尾里
+--   看 mode 记账"，而 s:leave 两边都会跑，一挪就变成 Esc 离开偷偷记输。
 --
 -- ⚠ 命名：状态名 "leave" 与状态机的生命周期钩子 s:leave 同名（SM:set 里调的就是
 --   prev:leave(nextName)）。下面的 s:leave 就是那个钩子，别在这里再放一个叫 leave 的字段。
 --
 -- enter 的入参：{ game = 当前牌局 }
---   三个出口（顺序即无害程度）：
+--   四个出口（顺序即无害程度）：
 --     Keep playing       切回 playing 并保留牌局（Esc 也落这里）
 --     Restart this deal  game.restart(g) → 同一副牌、同样的发牌顺序重开
+--     New deal           记一局败，然后开一副新牌（同认输面板的 New deal）
 --     Main menu          切到 menu，这一局丢掉
 --
--- 刻意【不】给 1/2/3 直选：resign 里 1 = Restart、3 = Keep playing（最安全）；
--- 这里 1 = Keep、3 = Main menu（最坏）。两个面板长得几乎一样，靠肌肉记忆按数字迟早出事。
+-- 刻意【不】给 1/2/3/4 直选：resign 里 1 = Restart、3 = Keep playing（最安全）；
+-- 这里 1 = Keep、4 = Main menu，而 3 从 M22 起是"记输开新局"。
+-- 两个面板长得几乎一样，靠肌肉记忆按数字迟早出事。
 --
 -- M19：那行种子带一个 Copy 小按钮（见 src/seedbox.lua），点一下写进系统剪贴板，
 --   方便抄到「Play a seed」屏去重玩。复制走 ctx.setClipboard 注入 —— 状态层的
 --   mousepressed 不许碰 love。面板因此从 372 高变 404：种子从说明句里拆出来单独一行。
 
-local const  = require("const")
-local game   = require("src.game")
-local render = require("src.render")
+local const   = require("const")
+local game    = require("src.game")
+local persist = require("src.persist")     -- M22：New deal 要记一局败
+local render  = require("src.render")
 local seedbox = require("src.seedbox")
-local text   = require("src.text")
-local ui     = require("src.ui")
+local text    = require("src.text")
+local ui      = require("src.ui")
 
 local M = {}
 
@@ -49,7 +52,10 @@ function M.new(ctx)
   --
   -- M19：ph 372 → 404。多出来的一行是"种子方框 + Copy 按钮"：
   -- 原来种子里嵌在说明句中间，插不进按钮，只能拆成两行。
-  s.pw, s.ph = 660, 404
+  -- M22：ph 404 → 474，第四个出口（New deal）。按钮尺寸和 gap 不动 ——
+  -- 变矮或收窄会让这一屏和认输面板看起来像两套控件。
+  -- 底部留白仍是 14px（最后一颗按钮下沿 → nav_hint），和三个按钮时一样。
+  s.pw, s.ph = 660, 474
   s.px = (const.VW - s.pw) / 2
   s.py = (const.VH - s.ph) / 2 - 6
 
@@ -93,9 +99,30 @@ function M.new(ctx)
     end,
   }
 
+  -- M22：New deal —— 和认输面板的 New deal 是同一件事：放弃这一局，记一局败，开新牌。
+  -- ⚠ 记账必须在这里（点击当下），不能挪进 s:leave / playing:leave：
+  --   这一屏的另外三个出口都不记账，而 s:leave 每次都会跑。
+  s.idxNew = #s.buttons + 1
+  s.buttons[s.idxNew] = ui.button{
+    x = bx, y = by0 + (bh + gap) * 2, w = bw, h = bh, kind = "option",
+    label = text.leave_new.name,
+    sub   = text.leave_new.sub,
+    act = function()
+      -- isWon 守卫和 resign 一致：赢了的那一帧已经有结论（recordWin 记过账），
+      -- 这里再记一次就是一局两笔。实际上 Esc 在胜利展示期什么都不做，
+      -- 这行是防御，不是日常路径。
+      if s.g and not game.isWon(s.g) then
+        persist.recordResult(ctx.settings, s.g.difficulty, false)
+        if ctx.saveSettings then ctx.saveSettings() end
+      end
+      -- 不带 resume → playing:enter 抽新种子发一副牌（并覆盖 save.txt）
+      ctx.sm:set("playing")
+    end,
+  }
+
   s.idxMenu = #s.buttons + 1
   s.buttons[s.idxMenu] = ui.button{
-    x = bx, y = by0 + (bh + gap) * 2, w = bw, h = bh, kind = "option",
+    x = bx, y = by0 + (bh + gap) * 3, w = bw, h = bh, kind = "option",
     label = text.leave_menu.name,
     sub   = text.leave_menu.sub,
     act = function()
@@ -132,7 +159,7 @@ function M.new(ctx)
   function s:mousepressed(mx, my, button)
     if button ~= 1 then return end
     -- 复制按钮先判：它是"读操作"，混进下面那轮循环会让人以为它也是个出口。
-    -- ⚠ 它【不在】s.buttons 里 —— 焦点链仍是 3 项，↑↓ 的绕圈行为一个字都不用改。
+    -- ⚠ 它【不在】s.buttons 里 —— 焦点链仍是 4 项，↑↓ 的绕圈行为一个字都不用改。
     if self.box:click(mx, my, seedbox.value(self.g), self.ctx) then return end
     for i, b in ipairs(self.buttons) do
       if ui.hit(b, mx, my) then
@@ -151,8 +178,8 @@ function M.new(ctx)
     elseif key == "return" or key == "kpenter" or key == "space" then
       self:activate(self.focus)
     elseif key == "c" then
-      -- 顺手给个键位。刻意【不】给 1/2/3：这里 1 = Keep、3 = Main menu，
-      -- 和 resign 的数字键语义正相反，见文件头。
+      -- 顺手给个键位。刻意【不】给数字键：这里 1 = Keep、4 = Main menu，
+      -- 和 resign 的 1/2/3 语义错位，见文件头。
       self.box:copy(seedbox.value(self.g), self.ctx)
     elseif key == "escape" then
       -- Esc = 反悔。这个面板是"确认破坏性操作"，默认出口必须是无害的那个。
