@@ -58,6 +58,9 @@ function M.new(difficulty, rng, seed)
   g.message   = ""           -- 最近一步的结果，给 HUD 显示
   g.rejectCol = nil          -- 最近一次"落点被拒"的列号（给界面描红用）
   g.history   = {}           -- 撤销栈（M7）：每份都是改动前的深拷贝快照
+  g.redo      = {}           -- 重做栈（M23）：撤销时把"撤销前"的快照压这里
+  g.log       = {}           -- 棋谱（M23）：按顺序记下每一步动作，给复盘用
+  g.logCursor = 0            -- 棋谱游标：当前这局走到了第几步（≤ #log）
   g.events    = {}           -- 动画事件（M8）：界面每帧取走，不参与快照
   g.lastMove  = nil          -- 上一步 {from, to}：给 hint 用来识别"原路搬回去"
 
@@ -90,6 +93,9 @@ function M.restart(g)
   g.score       = const.SCORE_START
   g.moves       = 0
   g.history     = {}
+  g.redo        = {}
+  g.log         = {}
+  g.logCursor   = 0
   g.selected    = nil
   g.rejectCol   = nil
   g.lastMove    = nil
@@ -295,11 +301,19 @@ local function setsPhrase(res)
     table.concat(glyphs, " "), res.count * const.SCORE_PER_SET)
 end
 
--- ===== 撤销（M7）=====
+-- ===== 撤销（M7）/ 重做（M23）/ 棋谱（M23）=====
 --
 -- 方案：**改动之前深拷贝一份快照**压进 g.history 栈。比"记录反向操作"简单得多，
 -- 而且天然覆盖了那些"顺手改了别的东西"的情况 —— 一次移动可能刚好补齐一组，
 -- 收组会同时改 foundations / score / 列里的 13 张牌，反向操作极难写全；快照一起回滚。
+--
+-- 重做（M23）就是反向栈：撤销时把"撤销前"的那份快照压进 g.redo，重做时再压回 history。
+-- 两个栈都是同一套 snapshot / apply，所以"撤销 → 重做 → 撤销"能无限来回。
+--
+-- 棋谱（M23）：每次真正改牌都往 g.log 追加一条【动作】，g.logCursor 记当前走到第几步。
+--   · 复盘不需要"每一步的快照"——洗牌和规则都是确定的，从开局 + 动作序列重放即可；
+--   · 新动作会把游标之后的"未来"截掉（和重做栈一起清），保证棋谱始终是一条直线；
+--   · 撤销/重做只移动游标，不动棋谱内容。
 --
 -- ⚠ undo 最常见的坑是【只复制了 table 外壳、没复制牌本身】：
 --   那样快照里的牌和正在玩的牌还是同一个 table，撤销回去再翻面/移动，
@@ -345,6 +359,45 @@ function M.snapshot(g)
   return s
 end
 
+-- 从一份快照造一副可操作的牌局（M23：复盘重放用）。
+-- 和 fromSave 的区别：这里【不重新发牌】—— 快照本身已经是完整牌桌，
+-- 重放只需要一个能调 rules 的对象，不需要知道种子背后的洗牌过程。
+function M.fromSnapshot(st, difficulty, seed)
+  if type(st) ~= "table" then return nil end
+
+  local g = {
+    tableau     = {},
+    stock       = {},
+    foundations = {},
+    score       = st.score or const.SCORE_START,
+    moves       = st.moves or 0,
+    seed        = seed,
+    difficulty  = difficulty,
+    selected    = nil,
+    message     = "",
+    rejectCol   = nil,
+    history     = {},
+    redo        = {},
+    log         = {},
+    logCursor   = 0,
+    events      = {},
+    lastMove    = nil,
+  }
+
+  for i = 1, const.COLS do
+    local src = st.tableau[i] or {}
+    local dst = {}
+    for k = 1, #src do dst[k] = copyCard(src[k]) end
+    g.tableau[i] = dst
+  end
+  for k = 1, #(st.stock or {}) do g.stock[k] = copyCard(st.stock[k]) end
+  for _, suit in ipairs(card.SUITS) do
+    g.foundations[suit] = (st.foundations and st.foundations[suit]) or 0
+  end
+
+  return g
+end
+
 -- 从自动存档恢复一局（M21）。
 --
 -- 【为什么先发一次牌，再把牌桌盖上去】
@@ -357,6 +410,8 @@ end
 -- 【为什么不恢复撤销栈 / 选中态 / 动画】
 --   它们是"这次会话里发生的事"，跨进程搬回来会让玩家撤销回到退出之前；
 --   而且 history 最多 100 份深拷贝，落盘就是 100 倍体积。
+-- 【棋谱则恢复】它只是动作序列（几百字节），复盘靠它重放；丢掉的话，
+--   接着上次那局就永远看不到复盘了。
 function M.fromSave(state, rng)
   if type(state) ~= "table" then return nil end
 
@@ -368,21 +423,49 @@ function M.fromSave(state, rng)
   g.score       = state.score
   g.moves       = state.moves
 
+  -- 棋谱（M23）：savegame 已经在 decode 里核过"条数 == moves"，这里再兜一层。
+  if type(state.log) == "table" and #state.log == g.moves then
+    g.log       = state.log
+    g.logCursor = #state.log
+  else
+    g.log       = {}
+    g.logCursor = 0
+  end
+
   -- game.new 往 g.events 里塞了一条"开局发牌"。恢复不是开局 ——
   -- 牌本来就该在桌上躺着，不该再来一次 1.15 秒的落牌动画。
   g.events  = {}
   g.history = {}
+  g.redo    = {}
   return g
 end
 
--- 压栈
-function M.pushHistory(g)
+-- 压栈 + 记棋谱（M23：action 可选）。
+-- 调用方必须在【真正改牌之前】调用；action 描述的是"接下来要做的这一步"。
+function M.pushHistory(g, action)
   if not g.history then g.history = {} end
+  if not g.redo    then g.redo    = {} end
+  if not g.log     then g.log     = {} end
+  if not g.logCursor then g.logCursor = #g.log end
+
+  -- 新动作 = 一条新分支：重做栈和棋谱里"游标之后的未来"同时作废。
+  g.redo = {}
+  if g.logCursor < #g.log then
+    for i = #g.log, g.logCursor + 1, -1 do
+      table.remove(g.log, i)
+    end
+  end
+
   g.history[#g.history + 1] = M.snapshot(g)
 
   -- 超上限丢最老的一份。table.remove(t, 1) 会重排索引，但栈很小，不值得为它做环形缓冲。
   while #g.history > HISTORY_MAX do
     table.remove(g.history, 1)
+  end
+
+  if action then
+    g.log[#g.log + 1] = action
+    g.logCursor = #g.log
   end
 end
 
@@ -396,26 +479,26 @@ function M.canUndo(g)
   return M.undoDepth(g) > 0
 end
 
--- 撤销一步。返回一句描述（和其它操作一样走 g.message）。
-function M.undo(g)
-  if not M.canUndo(g) then
-    return say(g, "nothing to undo")
-  end
+-- 还能重做几步（M23）
+function M.redoDepth(g)
+  if not g.redo then return 0 end
+  return #g.redo
+end
 
-  local snap = table.remove(g.history)
+function M.canRedo(g)
+  return M.redoDepth(g) > 0
+end
 
-  -- 直接把快照里的表接管过来。快照已经出栈，不会被第二次读，
-  -- 所以之后对牌的改动（翻面、移动）不会污染历史 —— 每份快照都是独立的深拷贝。
+-- 把一份快照接管成当前牌桌。undo / redo 共用。
+-- 快照已经出栈，不会被第二次读，所以之后对牌的改动不会污染历史。
+local function applySnapshot(g, snap)
   g.tableau     = snap.tableau
   g.stock       = snap.stock
   g.foundations = snap.foundations
   g.moves       = snap.moves
+  g.score       = snap.score      -- M23：精确还原，不再"撤销一次扣 1 分"（见 const 注释）
 
-  -- 分数：先回滚到快照，再扣掉撤销本身的 1 分。
-  -- 也就是说撤销【不会】把移动扣掉的那 1 分退回来 —— 否则可以靠"移动+撤销"刷分。
-  g.score = snap.score - const.SCORE_PER_UNDO
-
-  -- 撤销之后"上一步"已经被抹掉了，hint 不该再拿它判往返。
+  -- 撤销 / 重做之后"上一步"已经被抹掉了，hint 不该再拿它判往返。
   g.lastMove = nil
 
   -- 动画（M8）：撤销会把牌瞬间放回原位。正在播的"移动/收组"动画必须立刻作废，
@@ -423,10 +506,138 @@ function M.undo(g)
   emit(g, { kind = "reset" })
 
   M.deselect(g)
+end
+
+-- 撤销一步。返回一句描述（和其它操作一样走 g.message）。
+function M.undo(g)
+  if not M.canUndo(g) then
+    return say(g, "nothing to undo")
+  end
+
+  -- 先把"撤销前"的当前状态存进重做栈（M23）：重做就是把这一份再接管回来。
+  if not g.redo then g.redo = {} end
+  g.redo[#g.redo + 1] = M.snapshot(g)
+  while #g.redo > HISTORY_MAX do
+    table.remove(g.redo, 1)
+  end
+
+  local snap = table.remove(g.history)
+  applySnapshot(g, snap)
+
+  -- 棋谱游标跟着退一格（动作本身留在 log 里，重做还要用）
+  if g.logCursor and g.logCursor > 0 then
+    g.logCursor = g.logCursor - 1
+  end
 
   -- 提示里带上"还剩几步可撤"，玩家不用猜是不是撤到头了
   local left = #g.history > 0 and string.format(", %d more", #g.history) or ""
   return say(g, string.format("undo  [moves %d, score %d%s]", g.moves, g.score, left))
+end
+
+-- 重做一步（M23）：把撤销时存下的那份快照接管回来，并把当前状态压回撤销栈。
+-- 所以"撤销 → 重做 → 撤销"能无限来回，分数也不会漂。
+function M.redo(g)
+  if not M.canRedo(g) then
+    return say(g, "nothing to redo")
+  end
+
+  -- 当前状态压回撤销栈：重做之后玩家仍然可以撤销回来。
+  if not g.history then g.history = {} end
+  g.history[#g.history + 1] = M.snapshot(g)
+  while #g.history > HISTORY_MAX do
+    table.remove(g.history, 1)
+  end
+
+  local snap = table.remove(g.redo)
+  applySnapshot(g, snap)
+
+  if g.logCursor and g.logCursor < #g.log then
+    g.logCursor = g.logCursor + 1
+  end
+
+  local left = #g.redo > 0 and string.format(", %d more", #g.redo) or ""
+  return say(g, string.format("redo  [moves %d, score %d%s]", g.moves, g.score, left))
+end
+
+-- ===== 复盘：从棋谱重放（M23）=====
+--
+-- 【为什么不给每一步都存快照】
+--   一整局可能有几百步；快照是 104 张牌的深拷贝，存全份就是几十 MB。
+--   而洗牌、规则、收组都是确定性的 —— 只要知道开局 + 动作序列，重放出来的就是同一局。
+--   （这也是 savegame 敢只存 seed 的道理。）
+--
+-- 两张牌桌是否逐张一致（复盘校验用）。只比牌面与完成区，不比 message / selected。
+local function sameBoard(a, b)
+  if not (a and b) then return false end
+
+  for i = 1, const.COLS do
+    local x, y = a.tableau[i], b.tableau[i]
+    if not x or not y or #x ~= #y then return false end
+    for k = 1, #x do
+      local p, q = x[k], y[k]
+      if p.suit ~= q.suit or p.rank ~= q.rank or p.faceUp ~= q.faceUp then
+        return false
+      end
+    end
+  end
+
+  local xs, ys = a.stock, b.stock
+  if not xs or not ys or #xs ~= #ys then return false end
+  for k = 1, #xs do
+    local p, q = xs[k], ys[k]
+    if p.suit ~= q.suit or p.rank ~= q.rank or p.faceUp ~= q.faceUp then
+      return false
+    end
+  end
+
+  for _, suit in ipairs(card.SUITS) do
+    if (a.foundations[suit] or 0) ~= (b.foundations[suit] or 0) then
+      return false
+    end
+  end
+
+  return true
+end
+
+-- 返回 states（下标 0 = 开局，1..n = 第 k 步之后）和实际能重放到的步数。
+-- 动作若对不上（理论上只可能是手改过的棋谱），就停在最后一步能走通的地方，不抛错。
+-- skipCheck（M24）：归档条目没有"当前牌桌"可比，重放的终局本身就是它。
+function M.replayStates(g, skipCheck)
+  local states = {}
+  if not (g and g.initial) then return states, 0 end
+
+  local scratch = M.fromSnapshot(g.initial, g.difficulty, g.seed)
+  if not scratch then return states, 0 end
+
+  states[0] = M.snapshot(scratch)
+
+  local n = math.min(#(g.log or {}), g.logCursor or #(g.log or {}))
+  for i = 1, n do
+    local a = g.log[i]
+    local ok
+    if a.kind == "move" then
+      ok = M.tryMove(scratch, a.from, a.index, a.to)
+    else
+      ok = M.dealFromStock(scratch)
+    end
+    -- 中途对不上（手改过的棋谱）：整段复盘作废，别给玩家看半截历史
+    if not ok then return {}, 0 end
+
+    -- 重放不需要撤销栈 / 动画事件：每步清掉，免得留下 100 份用不上的深拷贝
+    scratch.events  = {}
+    scratch.history = {}
+    scratch.redo    = {}
+    states[i] = M.snapshot(scratch)
+  end
+
+  -- 最后一道：棋谱必须能还原出和当前牌桌一模一样的终局。
+  -- 对不上（旧存档没有棋谱、手改过、或洗牌算法换过）就返回空 ——
+  -- 宁可告诉玩家"没有复盘"，也不能拿开局冒充他刚才那局。
+  if not skipCheck and not sameBoard(scratch, g) then
+    return {}, 0
+  end
+
+  return states, n
 end
 
 -- ===== 点击语义 =====
@@ -447,6 +658,11 @@ function M.clickAt(g, vx, vy)
   -- 撤销按钮（M7）：底部那块按钮。它不在牌桌落点带里，所以必须先于其它判定。
   if layout.hitTestUndo(vx, vy) then
     return M.undo(g)
+  end
+
+  -- 重做按钮（M23）：和撤销并排，同样先于牌桌判定。
+  if layout.hitTestRedo(vx, vy) then
+    return M.redo(g)
   end
 
   local col, index = layout.hitTestTableau(g, vx, vy)
@@ -578,7 +794,14 @@ function M.tryMove(g, fromCol, fromIndex, toCol)
 
   -- --- 搬牌 ---
   -- 到这里这次移动一定成功，所以在【改任何东西之前】压一份快照（M7）。
-  M.pushHistory(g)
+  -- M23：同时记一条棋谱动作（count 必须在删牌之前算好）。
+  M.pushHistory(g, {
+    kind  = "move",
+    from  = fromCol,
+    index = fromIndex,
+    to    = toCol,
+    count = #src - fromIndex + 1,
+  })
 
   -- 动画（M8）：先量下这一段的旧 y —— 搬完之后原列就变短了，算不回来。
   local oldY = layout.cardY(src, fromIndex)
@@ -691,7 +914,7 @@ function M.dealFromStock(g)
 
   -- 从 stock 尾部取牌（LIFO，和 deck.dealNewGame 一致，这样同一副牌的取牌顺序可预测）
   -- 注意：先取到的给第 1 列，依次往右。10 次刚好取走一轮。
-  M.pushHistory(g)                   -- M7：补牌也是"一步"，同样要能撤销
+  M.pushHistory(g, { kind = "deal" })   -- M7：补牌也是"一步"；M23：同时记一条棋谱
 
   for i = 1, const.COLS do
     local c = table.remove(g.stock)
@@ -755,10 +978,11 @@ function M.dump(g)
     end
     out[#out + 1] = string.format("  col %2d (%d)  %s", i, #col, table.concat(parts, " "))
   end
-  out[#out + 1] = string.format("  stock (%d)   foundations: S%d H%d D%d C%d  = %d/8   moves=%d score=%d undo=%d",
+  out[#out + 1] = string.format("  stock (%d)   foundations: S%d H%d D%d C%d  = %d/8   moves=%d score=%d undo=%d redo=%d log=%d/%d",
     #g.stock, g.foundations.spades, g.foundations.hearts,
     g.foundations.diamonds, g.foundations.clubs,
-    M.foundationTotal(g), g.moves, g.score, M.undoDepth(g))
+    M.foundationTotal(g), g.moves, g.score,
+    M.undoDepth(g), M.redoDepth(g), g.logCursor or 0, #(g.log or {}))
   out[#out + 1] = string.rep("-", 68)
   return table.concat(out, "\n")
 end

@@ -78,8 +78,13 @@ function M.new(ctx)
         if s.ctx.saveSettings then s.ctx.saveSettings() end
       end
 
-      -- 不带 resume → playing:enter 用新种子发一副牌
-      ctx.sm:set("playing")
+      -- M24：这局真打过就先问"要不要留复盘"，再开新牌。
+      if s.g and s.g.log and (s.g.logCursor or 0) > 0 then
+        ctx.sm:set("saveask", { game = s.g, result = "lost", next = "playing" })
+      else
+        -- 不带 resume → playing:enter 用新种子发一副牌
+        ctx.sm:set("playing")
+      end
     end,
   }
 

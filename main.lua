@@ -8,6 +8,7 @@
 -- 想改界面流程，请看 src/states/*.lua；想改规则，看 src/rules.lua 与 src/game.lua。
 
 local const        = require("const")
+local archive      = require("src.archive")
 local persist      = require("src.persist")
 local render       = require("src.render")
 local savegame     = require("src.savegame")
@@ -21,6 +22,9 @@ local leave    = require("src.states.leave")
 local resign   = require("src.states.resign")
 local won      = require("src.states.won")
 local seedState = require("src.states.seed")
+local review    = require("src.states.review")
+local saveask   = require("src.states.saveask")
+local saved     = require("src.states.saved")
 
 local sm                       -- 状态机（ctx.sm 指向同一个对象）
 
@@ -101,6 +105,17 @@ function love.load()
     remove = function() return love.filesystem.remove(savegame.FILE) end,
   }
 
+  -- 归档（M24）：已结束战局的复盘（seed + 动作序列），和上面两个文件同目录。
+  -- 同样只注入 store，archive.lua 不认识 love，编码/校验能在终端测。
+  local archiveStore = {
+    read = function()
+      if not love.filesystem.getInfo(archive.FILE) then return nil end
+      return love.filesystem.read(archive.FILE)
+    end,
+    write  = function(s) return love.filesystem.write(archive.FILE, s) end,
+    remove = function() return love.filesystem.remove(archive.FILE) end,
+  }
+
   -- ===== 开发调试开关（M13）=====
   -- 用 == "1" 而不是"非空即真"：SPIDER_DEV=0 必须是关，否则"我明明关掉了"会变灵异事件。
   --
@@ -121,12 +136,19 @@ function love.load()
     quit     = function() love.event.quit() end,
     store    = fileStore,
     saveStore = saveStore,                        -- M21：当前这一局的自动存档
+    archiveStore = archiveStore,                  -- M24：已结束战局的归档
+    now      = function() return os.time() end,   -- 归档条目的时间戳（注入，测试可固定）
 
     -- 剪贴板（M19）：面板上的种子可以一键复制，种子屏可以 Cmd+V 粘贴。
     -- 和 quit / makeSeed 一样注入 —— 状态层的 mousepressed / keypressed 里
     -- 不许出现 love.*，否则终端测试加载 states 时就必须 mock 整个 love。
     setClipboard = function(s) love.system.setClipboardText(s) end,
     getClipboard = function() return love.system.getClipboardText() end,
+
+    -- 某个键现在是否按住（M25）：复盘屏靠它做"按住方向键连续翻页"。
+    -- keypressed 只在按下的那一刻来一次，要继续翻只能每帧问一次状态；
+    -- 和上面几个一样注入，状态层里绝不出现 love.keyboard。
+    keyDown = function(k) return love.keyboard.isDown(k) end,
   }
 
   -- 设置一改就落盘。放在这里而不是 settings.lua 里，因为只有 main 认识 love。
@@ -147,6 +169,9 @@ function love.load()
   sm.states.leave    = leave.new(ctx)
   sm.states.resign   = resign.new(ctx)
   sm.states.won      = won.new(ctx)
+  sm.states.review   = review.new(ctx)
+  sm.states.saveask  = saveask.new(ctx)
+  sm.states.saved    = saved.new(ctx)
 
   sm:set("menu")
 
@@ -154,6 +179,9 @@ function love.load()
   print("  in game: click a card then a highlighted column, or drag the run and drop it")
   print("  click stock to deal one card to every column")
   print("  Z / Ctrl+Z or the Undo button = take back the last move")
+  print("  Y / Ctrl+Y or the Redo button = put the undone move back")
+  print("  V = review this deal: step through every move from the opening")
+  print("  after a deal ends, a small prompt can keep it under menu > Saved deals")
   print("  H = ask for a hint (settings picks auto notice vs. a Hint button)")
   print("  Resign (top right) = give up: restart the same deal, or deal a fresh one")
   print("  menu > Play a seed = replay a deal from its 10-digit seed")

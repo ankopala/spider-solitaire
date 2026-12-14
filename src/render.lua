@@ -454,63 +454,73 @@ function M.drawCollectAnim(ui)
   setColor(const.COLOR_TEXT)
 end
 
--- 撤销按钮（M7）：放在底部空白区，与 foundation 槽共用同一条视觉基线（垂直居中）
+-- 撤销 / 重做（M7 / M23）：底部并排的两颗动作按钮，共用一套长相
 --
 -- 三种状态沿用菜单按钮的语言：
 --   可用   深底 + 中灰描边 + 浅灰字
 --   悬停   浅底 + 深字（反色，和 src/ui.lua 的按钮一致）
---   不可用 底色比空槽还暗一档、字灰掉 —— 让玩家一眼看出"现在没得撤"
-function M.drawUndoButton(g, ui)
-  local can = game.canUndo(g)
-  local hot = can and ui and ui.mouseX and layout.hitTestUndo(ui.mouseX, ui.mouseY)
-
-  local x, y, w, h = const.UNDO_X, const.UNDO_Y, const.UNDO_W, const.UNDO_H
+--   不可用 底色比空槽还暗一档、字灰掉 —— 让玩家一眼看出"现在没得撤/重做"
+--
+-- ⚠ 96 宽装不下"标签 + 右侧键位"（Undo ≈ 56px，Z ≈ 11px，右边距 8 会把两者挤到一起），
+--   所以 M23 改成【上下两行】：标签在上、键位在下，和 ui.drawButton 的 sub 行同一个套路。
+local function drawActionButton(x, y, w, h, label, keyText, can, hot, alpha)
+  alpha = alpha or 1
   local r = 10
 
   if hot then
-    setColor(const.COLOR_SELECT)
+    setColorA(const.COLOR_SELECT, alpha)
   elseif can then
-    setColor(const.COLOR_HUD)
+    setColorA(const.COLOR_HUD, alpha)
   else
-    setColor(const.COLOR_SLOT_FILL)
+    setColorA(const.COLOR_SLOT_FILL, alpha)
   end
   love.graphics.rectangle("fill", x, y, w, h, r, r)
 
   if hot then
-    setColor(const.COLOR_SELECT)
+    setColorA(const.COLOR_SELECT, alpha)
   elseif can then
-    setColor(const.COLOR_SLOT_LINE)
+    setColorA(const.COLOR_SLOT_LINE, alpha)
   else
-    setColorA(const.COLOR_SLOT_LINE, 0.45)
+    setColorA(const.COLOR_SLOT_LINE, 0.45 * alpha)
   end
   love.graphics.setLineWidth(2)
   love.graphics.rectangle("line", x, y, w, h, r, r)
   love.graphics.setLineWidth(1)
 
-  love.graphics.setFont(fontSmall)
-  local label = text.undo
-  local th    = fontSmall:getHeight()
+  local f  = fontSmall
+  local ft = fontTiny
+  local total = f:getHeight() + ft:getHeight()
+  local ty    = y + math.floor((h - total) / 2)
 
   if hot then
-    setColor(const.COLOR_BG)                 -- 浅底上用深字
+    setColorA(const.COLOR_BG, alpha)
   elseif can then
-    setColor(const.COLOR_TEXT)
+    setColorA(const.COLOR_TEXT, alpha)
   else
-    setColorA(const.COLOR_TEXT_DIM, 0.55)
+    setColorA(const.COLOR_TEXT_DIM, 0.55 * alpha)
   end
-  love.graphics.print(label,
-    x + (w - fontSmall:getWidth(label)) / 2,
-    y + (h - th) / 2)
+  love.graphics.setFont(f)
+  love.graphics.print(label, x + (w - f:getWidth(label)) / 2, ty)
 
-  -- 右侧一个小小的键位提示（Z）。Ctrl+Z 同样有效，这里只写最短的那个。
-  -- 垂直居中而不是贴右下角：贴角会看着像掉出来的一颗字。
-  love.graphics.setFont(fontTiny)
-  setColorA(hot and const.COLOR_BG or const.COLOR_TEXT_DIM, hot and 0.75 or 0.7)
-  love.graphics.print(text.undo_key,
-    x + w - 16 - fontTiny:getWidth(text.undo_key),
-    y + (h - fontTiny:getHeight()) / 2)
+  love.graphics.setFont(ft)
+  setColorA(hot and const.COLOR_BG or const.COLOR_TEXT_DIM, (hot and 0.75 or 0.7) * alpha)
+  love.graphics.print(keyText, x + (w - ft:getWidth(keyText)) / 2, ty + f:getHeight())
 
   setColor(const.COLOR_TEXT)                 -- 复位 alpha/颜色，别渗到后面的绘制
+end
+
+function M.drawUndoButton(g, ui)
+  local can = game.canUndo(g)
+  local hot = can and ui and ui.mouseX and layout.hitTestUndo(ui.mouseX, ui.mouseY)
+  drawActionButton(const.UNDO_X, const.UNDO_Y, const.UNDO_W, const.UNDO_H,
+    text.undo, text.undo_key, can, hot)
+end
+
+function M.drawRedoButton(g, ui)
+  local can = game.canRedo(g)
+  local hot = can and ui and ui.mouseX and layout.hitTestRedo(ui.mouseX, ui.mouseY)
+  drawActionButton(const.REDO_X, const.REDO_Y, const.REDO_W, const.REDO_H,
+    text.redo, text.redo_key, can, hot)
 end
 
 -- 提示按钮（M9）：只在 settings.hintMode == "button" 时画，排在 Undo 右边
@@ -666,9 +676,10 @@ function M.drawHUD(g, ui)
       text.suitCount(g.difficulty), game.foundationTotal(g), const.FOUND_COUNT,
       #g.stock, text.dealCount(game.dealsLeft(g)), g.moves or 0, g.score or 0), 300, ty)
 
-    -- 右下角提醒回菜单的键位（M6 起 Esc 不再直接退出游戏）
+    -- 右下角提醒回菜单的键位（M6 起 Esc 不再直接退出游戏）。
+    -- ui.hudHint 可以让别的屏（M23 复盘）换成自己的说明，不必改全局文案。
     love.graphics.setFont(fontTiny)
-    local hint = text.hud_menu_hint
+    local hint = (ui and ui.hudHint) or text.hud_menu_hint
     love.graphics.print(hint,
       const.VW - 20 - fontTiny:getWidth(hint),
       (const.HUD_H - fontTiny:getHeight()) / 2 + 2)
@@ -752,9 +763,13 @@ function M.draw(g, ui)
     M.drawTableau(g, ui)
     M.drawStock(g, ui)
     M.drawFoundations(g, ui)
-    M.drawUndoButton(g, ui)  -- M7
-    if ui and ui.hintMode == "button" then
-      M.drawHintButton(g, ui)  -- M9：只在 button 模式下出现
+    -- M23：复盘屏要把底部按钮藏掉（它看的是历史牌桌，撤销/重做/提示都没有意义）
+    if not (ui and ui.hideActions) then
+      M.drawUndoButton(g, ui)  -- M7
+      M.drawRedoButton(g, ui)  -- M23
+      if ui and ui.hintMode == "button" then
+        M.drawHintButton(g, ui)  -- M9：只在 button 模式下出现
+      end
     end
     M.drawCollectAnim(ui)    -- M8：收组的 13 张副本，压在牌桌之上
   end

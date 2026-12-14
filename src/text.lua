@@ -21,6 +21,27 @@ M.menu_seed_btn = "Play a seed"
 -- 菜单上那行"上一局的种子"。参数：种子字符串, 难度文案
 M.menu_seed     = "last seed %s  (%s)"
 
+-- ===== 归档（M24）=====
+-- 菜单里只在真的存过局时出现，副标题报数量。
+M.menu_saved     = "Saved deals"
+M.menu_saved_sub = "%d game%s kept"
+
+-- 一局结束后问一句"要不要留个复盘"
+M.saveask_title = "Save this deal?"
+M.saveask_lede  = "a replay goes to Saved deals on the main menu"
+M.saveask_won   = "won"
+M.saveask_lost  = "lost"
+M.saveask_save  = "Save replay"
+M.saveask_skip  = "Skip"
+
+-- 归档列表
+M.saved_title = "Saved deals"
+M.saved_empty = "nothing saved yet - save one when a deal ends"
+M.saved_hint  = "enter review   esc back"
+M.saved_won   = "won"
+M.saved_lost  = "lost"
+M.saved_none  = "no replay for this deal"
+
 -- ===== 自动存档（M21）=====
 -- 有存档时菜单第一项：接着上次那一局。
 -- "Continue" 比 "Resume" 短，和下面的 "Start"（开新局）也拉得开距离。
@@ -69,9 +90,11 @@ function M.dealCount(n)
   return string.format("%d deal%s", n, n == 1 and "" or "s")
 end
 
--- ===== 撤销 =====
+-- ===== 撤销 / 重做 =====
 M.undo     = "Undo"
-M.undo_key = "Z"        -- 按钮右侧的键位提示（Ctrl+Z 也行，见 playing.lua）
+M.undo_key = "Z"        -- 按钮下方的键位提示（Ctrl+Z 也行，见 playing.lua）
+M.redo     = "Redo"
+M.redo_key = "Y"        -- Ctrl+Y 同样有效（和 Z / Ctrl+Z 对称）
 
 -- ===== 底部提示条（auto 模式下替代上一步的 message）=====
 -- "moves" 不显示任何东西，所以这里只有三条。
@@ -125,6 +148,19 @@ function M.stats(best, wins, games, pct, isNew)
 end
 M.play_again = "Play again"
 M.main_menu  = "Main menu"
+M.won_review = "Review"        -- M23：通关之后回看这一局怎么打的
+
+-- ===== 复盘（M23）=====
+-- 一屏只回放，不改牌局。顶栏右侧的提示换成自己的，别再说 "esc: menu"。
+M.review_hud    = "review   v / esc: back"
+M.review_start  = "start of the deal"
+M.review_move   = "move %d / %d   col %d card %d  ->  col %d"
+M.review_deal   = "move %d / %d   dealt a round from the stock"
+M.review_none   = "no moves recorded yet"
+M.review_unavailable = "no replay available for this deal"
+M.review_prev   = "Prev"
+M.review_next   = "Next"
+M.review_back   = "esc back"
 
 -- ===== 种子输入屏（M12）=====
 M.seed_title = "Play a seed"

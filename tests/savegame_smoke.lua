@@ -380,6 +380,58 @@ end)())
 -- 文件大小：整个存档应该就是几百字节，别悄悄长成几十 KB
 check("存档小于 1KB", #savegame.encode(g4) < 1024)
 
+-- ===== 10. 棋谱（M23）：能量化落盘，坏了只丢棋谱不丢牌桌 =====
+section("10. 棋谱：落盘 / 宽容 / 校验")
+
+local gLog = newGame(4, SEED)
+gLog.log = {
+  { kind = "move", from = 1, index = 2, to = 3 },
+  { kind = "deal" },
+}
+gLog.logCursor = 2
+gLog.moves     = 2
+local logText = savegame.encode(gLog)
+
+check("有棋谱时写出 log 行", getLine(logText, "log") ~= nil)
+check("log 行两条 = moves", getLine(logText, "log") == "m,1,2,3;d")
+
+local stLog = savegame.decode(logText)
+check("棋谱能读回", stLog ~= nil and stLog.log ~= nil and #stLog.log == 2)
+check("第一条读回 move / from / index / to",
+  stLog and stLog.log[1].kind == "move" and stLog.log[1].from == 1
+  and stLog.log[1].index == 2 and stLog.log[1].to == 3)
+check("第二条读回 deal", stLog and stLog.log[2].kind == "deal")
+
+-- fromSave 把棋谱挂回牌局
+local gRest = game.fromSave(stLog, makeRng(SEED))
+check("恢复后 logCursor = moves", gRest ~= nil and gRest.logCursor == gRest.moves)
+check("恢复后棋谱条数不变", gRest ~= nil and #gRest.log == 2)
+
+-- 宽容：删掉 log 行 → 牌桌照收，只是没有复盘
+local noLog = savegame.decode(dropLine(logText, "log"))
+check("没有 log 行仍能读回牌桌", noLog ~= nil)
+check("没有 log 行时 log 为 nil", noLog ~= nil and noLog.log == nil)
+
+-- 宽容：log 行本身写坏 → 丢棋谱，牌桌保留
+local badLog = savegame.decode(setLine(logText, "log", "m,99,1,2"))
+check("列号越界的 log 被丢掉", badLog ~= nil and badLog.log == nil)
+
+local junkLog = savegame.decode(setLine(logText, "log", "d;lol;d"))
+check("认不出的动作整行丢弃", junkLog ~= nil and junkLog.log == nil)
+
+-- 严格一点：条数必须等于 moves（每个动作恰好一步）
+local shortLog = savegame.decode(setLine(logText, "log", "d"))
+check("log 条数对不上 moves → 丢掉棋谱", shortLog ~= nil and shortLog.log == nil)
+
+-- 真实牌局：从开局重放，终态必须与当前牌桌一致
+local gReal = newGame(4, SEED)
+game.dealFromStock(gReal)
+game.dealFromStock(gReal)
+local states, steps = game.replayStates(gReal)
+check("真实棋谱能重放到当前步", steps == gReal.moves and steps == 2)
+check("第 0 步与开局一致", steps >= 0 and sameBoard(states[0], gReal.initial))
+check("重放终态与当前牌桌一致", sameBoard(states[steps], gReal))
+
 -- ===== 汇总 =====
 print("")
 print(string.rep("=", 62))

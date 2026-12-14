@@ -6,6 +6,8 @@
 -- 键盘：
 --   Esc  有选中 → 取消选中；没有选中 → 打开"离开确认"面板（M15，不再直接回菜单）
 --   Z    撤销（Ctrl+Z 也走这里；底部还有个可点的 Undo 按钮）
+--   Y    重做（Ctrl+Y 也走这里；M23，撤回"刚才的撤回"）
+--   V    复盘（M23）：把这一局从头回放一遍
 --   H    要一次提示（两种模式都有效；button 模式下底部也有个 Hint 按钮）
 --   R    重新发牌（调试用）      D 终端打印牌桌      F1 调试浮层
 --
@@ -106,8 +108,8 @@ function M.new(ctx)
       g.foundations.diamonds, g.foundations.clubs,
       game.isWon(g) and "YES" or "no")
 
-    lines[#lines + 1] = string.format("undo: %d step(s) in history, canUndo=%s   (Z / ctrl+Z / button)",
-      game.undoDepth(g), game.canUndo(g) and "yes" or "no")
+    lines[#lines + 1] = string.format("undo: %d step(s), redo: %d, log: %d/%d   (Z / Y / button)",
+      game.undoDepth(g), game.redoDepth(g), g.logCursor or 0, #(g.log or {}))
 
     local head = anim.active(s.anim)
     lines[#lines + 1] = string.format("anim: %s   input %s",
@@ -464,6 +466,9 @@ function M.new(ctx)
     -- 清掉会画在背景上的残留：选中描边、被拒落点的暗红框、底部那句 message
     g.selected, g.rejectCol, g.message = nil, nil, ""
     g.history, g.events, g.lastMove = {}, {}, nil
+    -- 造局不是真的打出来的：棋谱一起清掉，免得结算屏的 Review 回放出一段
+    -- 和这副"8 组收满"的牌桌对不上的历史。
+    g.log, g.logCursor = {}, 0
 
     -- 固定假值，且自洽：500 + 8×100 − 96 步 = 1204。
     -- 用固定值而不是当前真值，是为了同一个布局连调十次时数字不变，截图可比对。
@@ -771,6 +776,21 @@ function M.new(ctx)
       self:invalidateHintList()
       if msg and msg ~= "" then print("[undo] " .. msg) end
       self:autosave()                 -- 撤销也是一步：退出后接着的应该是撤完的样子
+    elseif key == "y" then
+      -- 重做（M23）：Ctrl+Y 同样走到这里，和 Z / Ctrl+Z 完全对称。
+      local msg = game.redo(g)
+      self.drag = nil
+      self.hint = nil
+      self.hintDirty = true
+      self:invalidateHintList()
+      if msg and msg ~= "" then print("[redo] " .. msg) end
+      self:autosave()                 -- 重做改了牌桌：落盘
+    elseif key == "v" then
+      -- 复盘（M23）：把这一局交给 review 屏，当前牌局原样留着，回来接着打。
+      -- ⚠ sm:set 是同步的，调用之后不许再碰 self / g。
+      self.drag, self.press = nil, nil
+      self.ctx.sm:set("review", { game = g, returnTo = "playing" })
+      return
     elseif key == "h" then
       -- 要一次提示。两种模式都有效：auto 是"它自己会说"，button 是"问了才说"。
       self:requestHint()

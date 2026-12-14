@@ -24,7 +24,8 @@
 --     found=2,1,0,0          -- S,H,D,C
 --     t1=s13us12us11d...     -- s/h/d/c + 两位点数 + u(朝上)/d(朝下)
 --     stock=h05dh04d...
---   104 张 = 416 字符，整份约 640 字节。
+--     log=m,3,5,7;d;m,1,2,1  -- 棋谱（M23，可选）：从开局重放这一局
+--   104 张 = 416 字符，整份约 640 字节；棋谱每步约 8 字符。
 --
 -- 【宽容 vs 严格】
 --   settings.txt 的原则是"认不出的字段退回默认值"，因为它只影响显示和战绩。
@@ -88,6 +89,22 @@ local function encodeFound(f)
     math.floor(f.diamonds or 0), math.floor(f.clubs or 0))
 end
 
+-- 一步动作 -> "m,3,5,7"（从哪列第几张搬到哪列）或 "d"（补一轮）。
+-- 棋谱（M23）：复盘靠从开局重放它，所以只记"怎么走"，不记每步的牌桌。
+-- count 不用存 —— 搬牌永远是从 index 搬到列尾，重放时算得出来。
+local function actionCode(a)
+  if type(a) ~= "table" then return nil end
+  if a.kind == "deal" then return "d" end
+  if a.kind ~= "move" then return nil end
+
+  local from, index, to = a.from, a.index, a.to
+  if not (isInt(from) and isInt(index) and isInt(to)) then return nil end
+  if from < 1 or from > const.COLS or to < 1 or to > const.COLS or index < 1 then
+    return nil
+  end
+  return string.format("m,%d,%d,%d", from, index, to)
+end
+
 -- 牌局 -> 文本。没有种子 / 缺牌桌结构时返回 nil（调用方据此跳过这次写盘）。
 function M.encode(g)
   if type(g) ~= "table" then return nil end
@@ -114,6 +131,23 @@ function M.encode(g)
   local ss = encodePile(g.stock)
   if not ss then return nil end
   add("stock", ss)
+
+  -- 棋谱（M23，可选）：只存"已经走到"的那段（logCursor），重做栈里的未来不存 ——
+  -- 存档描述的是当前这一局，不是一条还能往前的分支。
+  -- 条数必须和 moves 对得上（每个动作恰好一步），对不上说明内存状态本身不完整，宁可不写。
+  local n = g.logCursor or 0
+  if g.log and n > 0 and n <= #g.log and n == (g.moves or -1) then
+    local parts, ok = {}, true
+    for i = 1, n do
+      local code = actionCode(g.log[i])
+      if not code then
+        ok = false
+        break
+      end
+      parts[#parts + 1] = code
+    end
+    if ok then add("log", table.concat(parts, ";")) end
+  end
 
   return table.concat(lines, "\n") .. "\n"
 end
@@ -274,6 +308,28 @@ function M.decode(text)
         local pile = decodePile(v)
         if not pile then return nil end
         st.stock = pile
+      elseif k == "log" then
+        -- 棋谱是【可选且宽容】的：认不出就丢掉它，牌桌照样接受。
+        -- 和牌桌的"全有或全无"正好相反 —— 复盘没了只是少个功能，牌局坏了才是灾难。
+        local entries, okLog = {}, true
+        if v ~= "" then
+          for part in string.gmatch(v, "[^;]+") do
+            local from, index, to = string.match(part, "^m,(%d+),(%d+),(%d+)$")
+            if from then
+              local f, idx, t = tonumber(from), tonumber(index), tonumber(to)
+              if f < 1 or f > const.COLS or t < 1 or t > const.COLS or idx < 1 then
+                okLog = false
+              else
+                entries[#entries + 1] = { kind = "move", from = f, index = idx, to = t }
+              end
+            elseif part == "d" then
+              entries[#entries + 1] = { kind = "deal" }
+            else
+              okLog = false
+            end
+          end
+        end
+        if okLog then st.log = entries end
       elseif string.match(k, "^t%d+$") then
         local i = tonumber(string.sub(k, 2))
         if not i or i < 1 or i > const.COLS then return nil end
@@ -304,6 +360,10 @@ function M.decode(text)
   }
 
   if not validate(st) then return nil end
+
+  -- 棋谱校验：条数必须等于 moves（每个动作恰好一步）。
+  -- 对不上就丢掉棋谱 —— 牌桌本身仍然有效，只是这一局没有复盘可看。
+  if st.log and #st.log ~= st.moves then st.log = nil end
 
   return st
 end

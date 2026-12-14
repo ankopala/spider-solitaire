@@ -45,13 +45,21 @@ const.FOUND_GAP   = 12
 const.FOUND_X0    = 50
 const.FOUND_Y     = 558
 
--- ===== 撤销按钮（M7）=====
+-- ===== 撤销 / 重做按钮（M7 / M23）=====
 -- 放在底部空白区：与 foundation 槽同一条视觉基线（558..642）里垂直居中，
 -- 左边界避开第 8 个槽（右沿 614），右边界离 stock（1130）还很远。
+--
+-- M23 之前 Undo 一颗 200 宽；加了 Redo 之后各 96 宽、间距 8 —— 整组右沿仍是 890，
+-- 所以 Hint 按钮（910 起）和 stock（1130 起）的位置一个都没动。
 const.UNDO_X = 690
 const.UNDO_Y = 572
-const.UNDO_W = 200
+const.UNDO_W = 96
 const.UNDO_H = 56
+
+const.REDO_X = 794              -- = UNDO_X + UNDO_W + 8
+const.REDO_Y = 572
+const.REDO_W = 96
+const.REDO_H = 56
 
 -- ===== 提示按钮（只在 settings.hintMode == "button" 时出现）=====
 -- 排在 Undo 右边：Undo 右沿 890，这里留 20px 间隙；右边离 stock(1130) 还有 40px。
@@ -89,12 +97,14 @@ const.ANIM_COLLECT       = 0.42    -- 收组：13 张飞进 foundation
 const.DRAG_START = 6
 
 -- ===== 计分（微软经典规则）=====
--- 初始 500、每成功移动一次 -1、每完成一组 K→A 入 foundation +100、每次撤销 -1。
--- 注意撤销的 -1 是叠加在"回滚到快照分数"之上的：撤销不会把移动扣的那 1 分退回来。
+-- 初始 500、每成功移动一次 -1、每完成一组 K→A 入 foundation +100。
+--
+-- M23 起撤销 / 重做都【精确还原】快照里的分数，不再有"撤销一次扣 1 分"。
+-- 原因：撤销要能和重做自由来回。若撤销扣 1、重做不退，来回一圈就白扣一分，
+-- 连按几次分数就漂走了。（"移动 -1、撤销还原"净 0，刷不出分。）
 const.SCORE_START    = 500
 const.SCORE_PER_MOVE = 1
 const.SCORE_PER_SET  = 100
-const.SCORE_PER_UNDO = 1
 
 -- ===== 颜色 =====
 -- 注意：love.graphics 的颜色是 0..1 的浮点，不是 0..255！

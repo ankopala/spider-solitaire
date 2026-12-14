@@ -20,8 +20,11 @@ local M = {}
 function M.new(ctx)
   local s = { ctx = ctx, summary = nil, g = nil, focus = 1, buttons = {}, t = 0 }
 
-  local bw, bh = 240, 56
-  local x0, y0 = 390, 424
+  -- 三颗出口按钮（M23 加了 Review）：3 × 176 + 2 × 20 = 568，在 600 宽面板里居中。
+  -- 等宽而不是把 Review 塞小：三颗都是"离开这一屏"的动作，视觉份量一致。
+  local bw, bh = 176, 56
+  local gap    = 20
+  local x0, y0 = 356, 424
 
   -- 面板 600×340、px=340（draw 里也是这两个数）
   local pw, ph = 600, 340
@@ -36,17 +39,37 @@ function M.new(ctx)
     chipW = const.SEEDBOX_CHIP_W_LONG,
   }
 
+  -- M24：离开结算屏的出口。这局真打过（有棋谱）就先问一句"要不要留复盘"；
+  -- 空局 / 调试造局（棋谱被清）直接走，不弹多余对话框。
+  local function exitTo(target)
+    local g = s.g
+    if g and g.log and (g.logCursor or 0) > 0 then
+      ctx.sm:set("saveask", { game = g, result = "won", next = target })
+    else
+      ctx.sm:set(target)
+    end
+  end
+
   s.buttons[1] = ui.button{
     x = x0, y = y0, w = bw, h = bh,
     label = text.play_again,
     primary = true,
-    act = function() ctx.sm:set("playing") end,       -- playing:enter 会重新发牌
+    act = function() exitTo("playing") end,       -- playing:enter 会重新发牌
   }
 
   s.buttons[2] = ui.button{
-    x = x0 + bw + 20, y = y0, w = bw, h = bh,
+    x = x0 + bw + gap, y = y0, w = bw, h = bh,
     label = text.main_menu,
-    act = function() ctx.sm:set("menu") end,
+    act = function() exitTo("menu") end,
+  }
+
+  -- M23：复盘。把摘要一起带过去 —— 复盘结束要原样回到这一屏，而不是另开一局。
+  s.buttons[3] = ui.button{
+    x = x0 + (bw + gap) * 2, y = y0, w = bw, h = bh,
+    label = text.won_review,
+    act = function()
+      ctx.sm:set("review", { game = s.g, returnTo = "won", summary = s.summary })
+    end,
   }
 
   function s:enter(summary)
@@ -116,10 +139,12 @@ function M.new(ctx)
       self:activate(1)
     elseif key == "escape" or key == "m" then
       self:activate(2)
+    elseif key == "v" then
+      self:activate(3)                 -- M23：复盘
     elseif key == "left" or key == "a" then
-      self.focus = 1
+      self.focus = (self.focus - 2) % #self.buttons + 1   -- 循环，三颗也能绕
     elseif key == "right" or key == "d" then
-      self.focus = 2
+      self.focus = (self.focus % #self.buttons) + 1
     elseif key == "c" then
       -- 复制种子：赢了想把这一局分享出去时最有用
       self.box:copy(seedbox.value(self.g), self.ctx)

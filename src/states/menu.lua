@@ -4,6 +4,7 @@
 -- 或者退出。键盘：↑↓ 移动焦点、Enter/空格 确认；鼠标：点谁算谁。
 
 local const   = require("const")
+local archive = require("src.archive")
 local persist = require("src.persist")
 local seed    = require("src.seed")
 local text    = require("src.text")
@@ -19,7 +20,7 @@ local M = {}
 local BTN_W, BTN_H, BTN_GAP, ANCHOR_Y = 340, 60, 24, 446
 
 function M.new(ctx)
-  local s = { ctx = ctx, focus = 1, buttons = {} }
+  local s = { ctx = ctx, focus = 1, buttons = {}, entries = {} }
 
   -- Continue 的副标题：这一局是什么样。
   -- 只放"能认出来"的：难度 + 步数。种子已经在按钮下面这一行之外的地方出现过，
@@ -61,14 +62,42 @@ function M.new(ctx)
       label = text.menu_seed_btn,
       act   = function() self.ctx.sm:set("seed") end,
     }
+
+    -- 归档（M24）：只在真的存过局时出现。没有就完全不占位置。
+    local saved = self.entries or {}
+    if #saved > 0 then
+      defs[#defs + 1] = {
+        label = text.menu_saved,
+        sub   = string.format(text.menu_saved_sub, #saved,
+          #saved == 1 and "" or "s"),
+        act   = function() self.ctx.sm:set("saved") end,
+      }
+    end
+
     defs[#defs + 1] = {
       label = text.quit,
       act   = function() self.ctx.quit() end,
     }
 
     local n     = #defs
-    local total = n * BTN_H + (n - 1) * BTN_GAP
+
+    -- M24：有了 Saved deals 之后最多会到 5 项（Continue / Start / seed / Saved / Quit）。
+    -- 5 × 60 + 4 × 24 = 396，整组从 248 起 —— 会压到 246 那行统计文字。
+    -- 所以只在 5 项时把按钮压到 52 高、间距 16：整组 324，从 284 起，仍居中于 446。
+    local bh, gap = BTN_H, BTN_GAP
+    if n >= 5 then
+      bh, gap = 52, 16
+    end
+
+    local total = n * bh + (n - 1) * gap
     local y0    = math.floor(ANCHOR_Y - total / 2)
+
+    -- 「last seed」那行在 y=274，而 4 项时按钮会从 290 起 —— 会压上两个像素。
+    -- 有那行时把整组往下挪到 296 起（最后一项仍在 nav_hint 636 之上）。
+    if self.ctx.lastSeed and not self.ctx.pendingSave and y0 < 296 then
+      y0 = 296
+    end
+
     local x     = (const.VW - BTN_W) / 2
 
     self.buttons = {}
@@ -76,9 +105,9 @@ function M.new(ctx)
       local d = defs[i]
       self.buttons[i] = ui.button{
         x     = x,
-        y     = y0 + (i - 1) * (BTN_H + BTN_GAP),
+        y     = y0 + (i - 1) * (bh + gap),
         w     = BTN_W,
-        h     = BTN_H,
+        h     = bh,
         label = d.label,
         sub   = d.sub,
         primary = d.primary,
@@ -94,6 +123,8 @@ function M.new(ctx)
     -- 存档可能在别处被改写（赢了清档、认输换了新局），进菜单时重读一次最省心。
     -- 读的是一个小文件，只在切进这一屏时发生一次，不是每帧。
     if self.ctx.reloadSave then self.ctx.reloadSave() end
+    -- 归档同理：列表只在进菜单时读一次，决定要不要多一颗 Saved deals。
+    self.entries = archive.load(self.ctx.archiveStore)
     self:build()
     self.focus = 1
     print("[state] menu")

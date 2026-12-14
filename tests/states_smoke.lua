@@ -98,6 +98,18 @@ local function makeCtx(difficulty, seed)
   save.remove = function() save.text = nil; save.removes = save.removes + 1; return true end
   ctx.saveStore = save
 
+  -- M24：归档的假 store（同样各带一份，避免串味）。now 固定，条目时间可断言。
+  local arc = { text = nil, writes = 0 }
+  arc.read   = function() return arc.text end
+  arc.write  = function(s) arc.text = s; arc.writes = arc.writes + 1; return true end
+  arc.remove = function() arc.text = nil; return true end
+  ctx.archiveStore = arc
+  ctx.now = function() return 1765000000 end
+
+  -- M25：按住方向键连续翻页。测试里 ctx.held.right = true 就表示"正按着"。
+  ctx.held = {}
+  ctx.keyDown = function(k) return ctx.held[k] == true end
+
   return ctx
 end
 
@@ -931,7 +943,7 @@ check("结算屏的种子行带难度",
 check("结算屏控件在面板内、在按钮之上",
   wsC.box.x >= wsC.px and wsC.box.x + wsC.box.w <= wsC.px + wsC.pw
   and wsC.box.y + wsC.box.h <= wsC.buttons[1].y)
-check("结算屏出口仍是 2 项（复制不进焦点链）", #wsC.buttons == 2)
+check("结算屏出口 3 项（Play again / Main menu / Review，复制不进焦点链）", #wsC.buttons == 3)
 check("结算屏方框用的是加宽版", wsC.box.chipW == const.SEEDBOX_CHIP_W_LONG)
 -- 270px 这个宽度是按"今天这行最长的样子"定的：字符串再变长就得重新量宽度。
 check("结算屏种子行不超过 27 字符", #(wsC:boxText()) <= 27)
@@ -1442,6 +1454,515 @@ ctxM.pendingSave = nil
 mMenu:build()
 check("存档消失后焦点夹回最后一项", mMenu.focus == 3)
 check("重建后 3 项", #mMenu.buttons == 3)
+
+-- ===== 16. 重做 + 复盘（M23）=====
+-- 单独包成一个函数：主 chunk 的局部变量已经贴近 Lua 5.1 的 200 个上限，
+-- 再往顶层塞十几个 local 会直接编译不过（too many local variables）。
+local function testM23()
+section("16. 重做与复盘：Y / V 键，review 屏")
+
+local hintMod    = require("src.hint")
+local reviewMod  = require("src.states.review")
+
+-- 牌桌签名：比字段更直观，专测"撤销/重做之后是不是同一副牌"
+local function boardSig(g)
+  local parts = {}
+  for i = 1, const.COLS do
+    local t = {}
+    for _, c in ipairs(g.tableau[i]) do
+      t[#t + 1] = c.suit .. c.rank .. (c.faceUp and "u" or "d")
+    end
+    parts[#parts + 1] = table.concat(t, ",")
+  end
+  local s = {}
+  for _, c in ipairs(g.stock) do s[#s + 1] = c.suit .. c.rank .. (c.faceUp and "u" or "d") end
+  parts[#parts + 1] = table.concat(s, ",")
+  parts[#parts + 1] = string.format("%d/%d/%d/%d",
+    g.foundations.spades, g.foundations.hearts,
+    g.foundations.diamonds, g.foundations.clubs)
+  return table.concat(parts, "|")
+end
+
+-- --- 16.1 playing：Z 撤销、Y 重做 ---
+local ctxRY = makeCtx(4, 20251213)
+local pRY   = playing.new(ctxRY)
+pRY:enter()
+
+local mvRY = hintMod.findMove(pRY.g)
+check("真实牌局里找得到一步", mvRY ~= nil)
+
+local sigRY0 = boardSig(pRY.g)
+if mvRY then
+  game.tryMove(pRY.g, mvRY.from, mvRY.index, mvRY.to)
+end
+local sigRY1 = boardSig(pRY.g)
+check("走一步后棋谱记一条", #pRY.g.log == 1 and pRY.g.logCursor == 1)
+
+pRY:keypressed("z")
+check("Z 撤销回到走之前", boardSig(pRY.g) == sigRY0)
+check("撤销后有待重做", game.canRedo(pRY.g) == true)
+
+pRY:keypressed("y")
+check("Y 重做回到走之后", boardSig(pRY.g) == sigRY1)
+check("重做后重做栈清空、撤销栈还在",
+  game.canRedo(pRY.g) == false and game.canUndo(pRY.g) == true)
+check("自动存档里带上了棋谱",
+  ctxRY.saveStore.text ~= nil
+  and string.find(ctxRY.saveStore.text, "log=", 1, true) ~= nil)
+
+ctxRY.log = {}
+pRY:keypressed("v")
+check("V 打开复盘", lastLog(ctxRY) == "review")
+check("复盘拿到真实牌局与返回目标",
+  ctxRY.lastArg ~= nil and ctxRY.lastArg.game == pRY.g
+  and ctxRY.lastArg.returnTo == "playing")
+
+-- --- 16.2 review 屏：状态列表 / 逐步 / 退出 ---
+-- 用两轮补牌的局（步数 = 2），才够测"前进/后退"两头
+local gRV = game.new(4, makeRng(424242))
+game.dealFromStock(gRV)
+game.dealFromStock(gRV)
+
+local ctxRV = makeCtx(4, 7)
+local rv    = reviewMod.new(ctxRV)
+rv:enter({ game = gRV, returnTo = "playing" })
+
+check("进来停在最新一步", rv.idx == rv.n and rv.n == gRV.logCursor and rv.n == 2)
+check("状态列表 0..n 齐全", rv.states[0] ~= nil and rv.states[rv.n] ~= nil)
+check("最后一步的牌桌与真实牌局一致", boardSig(rv.states[rv.n]) == boardSig(gRV))
+check("第 0 步的步数为 0", rv.states[0].moves == 0)
+
+rv:keypressed("home")
+check("Home 回到开局", rv.idx == 0)
+check("开局的动作描述", rv:moveText() == text.review_start)
+
+rv:keypressed("right")
+check("→ 前进一步", rv.idx == 1)
+check("第 1 步有动作描述", #rv:moveText() > 0 and rv:moveText() ~= text.review_start)
+
+rv:keypressed("end")
+check("End 跳到最新", rv.idx == rv.n)
+rv:keypressed("right")
+check("已在最新时 → 不动", rv.idx == rv.n)
+rv:keypressed("left")
+check("← 后退一步", rv.idx == rv.n - 1)
+
+-- 鼠标翻页按钮
+rv.idx = 1
+rv:mousepressed(rv.nextBtn.x + 5, rv.nextBtn.y + 5, 1)
+check("点 Next 前进", rv.idx == 2)
+rv:mousepressed(rv.prevBtn.x + 5, rv.prevBtn.y + 5, 1)
+check("点 Prev 后退", rv.idx == 1)
+
+ctxRV.log = {}
+rv:keypressed("escape")
+check("Esc 回 playing", lastLog(ctxRV) == "playing")
+check("回 playing 用 resume（不重新发牌）",
+  ctxRV.lastArg ~= nil and ctxRV.lastArg.resume == true)
+
+-- --- 16.3 从结算屏进复盘，退出回结算屏 ---
+local ctxRW = makeCtx(4, 9)
+local rvw   = reviewMod.new(ctxRW)
+local fakeSum = { game = pRY.g, difficulty = 4, score = 500, moves = 1 }
+rvw:enter({ game = pRY.g, returnTo = "won", summary = fakeSum })
+ctxRW.log = {}
+rvw:keypressed("v")
+check("从结算屏进来的复盘，退出回 won", lastLog(ctxRW) == "won")
+check("回 won 时把摘要原样带回", ctxRW.lastArg == fakeSum)
+
+-- --- 16.4 没有棋谱也能进（只有开局） ---
+local gEmpty = game.new(4, makeRng(3))
+gEmpty.log, gEmpty.logCursor = {}, 0
+local ctxRE = makeCtx(4)
+local rve   = reviewMod.new(ctxRE)
+rve:enter({ game = gEmpty, returnTo = "playing" })
+check("没有棋谱也能进复盘（只有开局）", rve.n == 0 and rve.idx == 0)
+rve:keypressed("left")
+check("只有一步时 ← 不动", rve.idx == 0)
+
+-- 旧存档 / 坏棋谱：牌桌已经走了几步，但没有可重放的棋谱
+local gNoLog = game.new(4, makeRng(88))
+game.dealFromStock(gNoLog)             -- moves = 1
+gNoLog.log, gNoLog.logCursor = {}, 0   -- 模拟 M21 的旧档（那时还不存棋谱）
+local rvNL = reviewMod.new(makeCtx(4))
+rvNL:enter({ game = gNoLog, returnTo = "playing" })
+check("没有棋谱的残局：复盘明确不可用", rvNL.unavailable == true and rvNL.n == 0)
+check("不可用时仍把当前牌桌画出来", boardSig(rvNL.states[0]) == boardSig(gNoLog))
+check("描述写的是没有复盘", rvNL:moveText() == text.review_unavailable)
+
+-- --- 16.5 结算屏：第三颗 Review 按钮 ---
+local ctxW3 = makeCtx(4)
+local w3    = won.new(ctxW3)
+w3:enter({ game = pRY.g, difficulty = 4, score = 500, moves = 1 })
+
+check("结算屏 3 颗出口按钮", #w3.buttons == 3)
+check("第三颗是 Review", w3.buttons[3].label == text.won_review)
+check("三颗按钮都在面板宽度内",
+  w3.buttons[1].x >= w3.px and w3.buttons[3].x + w3.buttons[3].w <= w3.px + w3.pw)
+
+ctxW3.log = {}
+w3:keypressed("v")
+check("结算屏 V 进复盘", lastLog(ctxW3) == "review")
+check("复盘带回返回目标 won", ctxW3.lastArg ~= nil and ctxW3.lastArg.returnTo == "won")
+
+ctxW3.log = {}
+w3:mousepressed(w3.buttons[3].x + 5, w3.buttons[3].y + 5, 1)
+check("点 Review 按钮进复盘", lastLog(ctxW3) == "review")
+
+w3.focus = 1
+w3:keypressed("left")
+check("won：← 从第 1 项绕到第 3 项", w3.focus == 3)
+w3:keypressed("right")
+check("won：→ 从第 3 项绕回第 1 项", w3.focus == 1)
+
+-- --- 16.6 真状态机：playing / won 与 review 来回，牌局不能被弄丢 ---
+local ctxSM = makeCtx(4, 777)
+local smSM  = statemachine.new({}, ctxSM)
+ctxSM.sm = smSM
+smSM.states.menu    = menu.new(ctxSM)
+smSM.states.playing = playing.new(ctxSM)
+smSM.states.won     = won.new(ctxSM)
+smSM.states.review  = reviewMod.new(ctxSM)
+
+smSM:set("playing", { seed = 24680 })
+local pSM = smSM.states.playing
+game.dealFromStock(pSM.g)
+
+smSM:keypressed("v")
+check("真状态机：playing → review", smSM:is("review") == true)
+check("真状态机：复盘重放出补牌这一步",
+  smSM.states.review.n == 1 and smSM.states.review.states[1] ~= nil)
+smSM:keypressed("escape")
+check("真状态机：review → playing", smSM:is("playing") == true)
+check("回 playing 后牌局原样（stock 仍是 40）", #pSM.g.stock == 40)
+
+-- 结算屏 → 复盘 → 结算屏：摘要要原样回来
+smSM:set("won", { game = pSM.g, difficulty = 4, score = pSM.g.score, moves = pSM.g.moves })
+smSM:keypressed("v")
+check("真状态机：won → review", smSM:is("review") == true)
+smSM:keypressed("escape")
+check("真状态机：review → won", smSM:is("won") == true)
+check("回 won 后仍拿着同一副牌", smSM.states.won.g == pSM.g)
+
+-- --- 16.7 按住方向键连续翻页（M25）---
+-- 用假的 states 直接把 n 撑到 120：真实牌局只有 5 轮补牌，翻不到几十步就到底，
+-- 测不出"越按越快"和"封顶"。这一屏只在 draw 里读快照，测试不 draw，所以够用。
+local fake0 = { tableau = {}, stock = {}, foundations = {}, score = 500, moves = 0 }
+local fakeStates = { [0] = fake0 }
+for i = 1, 120 do fakeStates[i] = fake0 end
+
+local ctxH = makeCtx(4, 11)
+local rvh  = reviewMod.new(ctxH)
+rvh:enter({ states = fakeStates, n = 120, returnTo = "saved", meta = { log = {} } })
+rvh:keypressed("home")
+
+-- 曲线的形状（纯函数，和界面无关）
+check("按住 0 秒时间隔 = HOLD_DELAY", math.abs(reviewMod.repeatInterval(0) - 0.30) < 1e-9)
+check("间隔随按住时间单调变短",
+  reviewMod.repeatInterval(1.2) < reviewMod.repeatInterval(0.6))
+check("更长也不会反弹", reviewMod.repeatInterval(3) <= reviewMod.repeatInterval(2))
+check("最快间隔封在 0.045（约 22 步/秒）",
+  math.abs(reviewMod.repeatInterval(60) - 0.045) < 1e-9)
+
+-- 按下：立刻翻一格，并进入按住模式
+rvh:keypressed("right")
+check("按 right 立刻翻一格", rvh.idx == 1)
+check("按下后进入按住模式", rvh.hold ~= nil and rvh.hold.dir == 1)
+
+-- 松手（不按住）：下一帧就停
+rvh:update(1 / 60)
+check("没按住时 update 立刻退出按住模式", rvh.hold == nil and rvh.idx == 1)
+
+-- 按住不放：0.30s 之前不重复
+rvh:keypressed("right")                         -- 重新按下（上一帧松手已经清掉 hold）
+check("重新按下再翻一格", rvh.idx == 2)
+ctxH.held.right = true
+local tFrames = 17                              -- 17/60 ≈ 0.283s，略小于 0.30
+for _ = 1, tFrames do rvh:update(1 / 60) end
+check("按住 0.28s 还没开始重复", rvh.idx == 2)
+
+for _ = 1, 2 do rvh:update(1 / 60) end          -- 越过 0.30s
+check("越过 0.30s 后开始连续翻", rvh.idx == 3)
+
+-- 加速：后半秒翻得比前半秒多
+rvh.idx = 0
+rvh:keypressed("right")                         -- 1
+rvh.hold.t = 0
+for _ = 1, 20 do rvh:update(1 / 60) end          -- 先到 0.33s，跨过起翻点
+local mid = rvh.idx
+for _ = 1, 30 do rvh:update(1 / 60) end          -- 第 1 段 0.5s
+local firstHalf = rvh.idx - mid
+mid = rvh.idx
+for _ = 1, 30 do rvh:update(1 / 60) end          -- 第 2 段 0.5s
+local secondHalf = rvh.idx - mid
+check("按得越久翻得越快（后 0.5s 不慢于前 0.5s）", secondHalf >= firstHalf)
+check("两段确实都在翻", firstHalf >= 1 and secondHalf >= 1)
+
+-- 单帧上限：dt 很大（窗口拖了一下）也不会瞬移半局
+local beforeJump = rvh.idx
+rvh:update(5)                                    -- 相当于 300 帧
+check("单帧最多翻 6 步", rvh.idx - beforeJump <= 6)
+check("单帧确实翻了（不是整段丢掉）", rvh.idx - beforeJump >= 1)
+
+-- 到顶就停
+rvh.idx = 118
+for _ = 1, 300 do rvh:update(1 / 60) end
+check("按住到头停在最后一步", rvh.idx == rvh.n and rvh.n == 120)
+
+-- 松手：立刻停，且不再累积
+ctxH.held.right = false
+rvh:update(1 / 60)
+check("松手后退出按住模式", rvh.hold == nil)
+local frozen = rvh.idx
+for _ = 1, 60 do rvh:update(1 / 60) end
+check("松手后 idx 不再变", rvh.idx == frozen)
+
+-- Home / End 会取消按住，不会一边跳一边自动翻
+rvh.idx = 5
+rvh:keypressed("right")
+ctxH.held.right = true
+rvh:keypressed("home")
+check("Home 取消按住", rvh.hold == nil and rvh.idx == 0)
+
+-- 别名键：用 a / d 进入，按住 left / right 也算继续按着
+rvh:keypressed("d")
+check("d 等同于 right", rvh.idx == 1 and rvh.hold.dir == 1)
+ctxH.held.right = true
+for _ = 1, 40 do rvh:update(1 / 60) end
+check("d 进入后按住 right 照样连续翻", rvh.idx > 1)
+ctxH.held.right = false
+
+-- 没注入 keyDown（状态层不认识 love）：update 什么都不做，也不能报错
+local rvNoCtx = reviewMod.new({})
+rvNoCtx:enter({ states = fakeStates, n = 10, returnTo = "saved", meta = { log = {} } })
+rvNoCtx:keypressed("home")
+rvNoCtx:keypressed("right")
+local okNoCtx = pcall(rvNoCtx.update, rvNoCtx, 1 / 60)
+check("没有 ctx.keyDown 时 update 不报错也不翻页", okNoCtx and rvNoCtx.idx == 1)
+end
+
+testM23()
+
+-- ===== 17. 归档：提示 / 列表 / 菜单入口（M24）=====
+-- 同样单独成函数，别把主 chunk 的局部变量再往上推。
+local function testM24()
+section("17. 归档：Save this deal? / Saved deals / 菜单入口")
+
+local archiveMod = require("src.archive")
+local saveaskMod = require("src.states.saveask")
+local savedMod   = require("src.states.saved")
+local reviewMod  = require("src.states.review")
+
+local function fakeEntry(seed, diff, result, logCount, t)
+  local log = {}
+  for i = 1, logCount do log[i] = { kind = "deal" } end
+  return {
+    seed = seed, difficulty = diff, result = result,
+    score = 500, moves = logCount, t = t, log = log,
+  }
+end
+
+-- --- 17.1 菜单：有归档才多一项 ---
+local ctxA = makeCtx(4, 1)
+local two = {
+  fakeEntry(111, 4, "won",  3, 1765000000),
+  fakeEntry(222, 2, "lost", 1, 1765000100),
+}
+archiveMod.save(two, ctxA.archiveStore)
+
+local mA = menu.new(ctxA)
+mA:enter()
+check("没有存档、有 2 条归档 → 4 项", #mA.buttons == 4)
+check("第三项是 Saved deals", mA.buttons[3].label == text.menu_saved)
+check("副标题报数量",
+  mA.buttons[3].sub ~= nil and string.find(mA.buttons[3].sub, "2", 1, true) ~= nil)
+
+ctxA.log = {}
+mA:keypressed("down")
+mA:keypressed("down")
+mA:keypressed("return")
+check("点 Saved deals → saved", lastLog(ctxA) == "saved")
+
+-- 存档 + 归档并存 → 5 项；版面仍不能压到统计行
+ctxA.pendingSave = { seed = 1, difficulty = 4, moves = 3 }
+mA:build()
+check("有存档 + 归档 → 5 项", #mA.buttons == 5)
+check("5 项时第一颗按钮在统计行之下", mA.buttons[1].y > 264)
+check("5 项时最后一颗按钮在 nav 提示之上",
+  mA.buttons[5].y + mA.buttons[5].h < 636)
+
+-- 没有存档、但有 last seed 行 + 归档（4 项）：整组要避开 y=274 那行
+ctxA.pendingSave = nil
+ctxA.lastSeed    = 1234567890
+ctxA.lastSeedDiff = 4
+mA:build()
+check("4 项 + last seed 时第一颗按钮下移", mA.buttons[1].y >= 296)
+check("4 项 + last seed 时最后一颗仍在 nav 之上",
+  mA.buttons[#mA.buttons].y + mA.buttons[#mA.buttons].h < 636)
+
+-- --- 17.2 列表屏 ---
+local ctxS = makeCtx(4, 2)
+archiveMod.save(two, ctxS.archiveStore)
+local sv = savedMod.new(ctxS)
+sv:enter()
+check("列表读到 2 条", #sv.entries == 2)
+check("焦点在第 1 条", sv.focus == 1)
+sv:keypressed("down")
+check("↓ 到第 2 条", sv.focus == 2)
+sv:keypressed("down")
+check("再 ↓ 绕回第 1 条", sv.focus == 1)
+sv:keypressed("up")
+check("↑ 从第 1 条绕到最后", sv.focus == 2)
+
+check("列表顺序是最新在前", sv.entries[1].seed == 111)
+
+ctxS.log = {}
+sv:open(1)
+check("打开条目 → review", lastLog(ctxS) == "review")
+check("review 拿到 states / n / returnTo",
+  ctxS.lastArg.states ~= nil and ctxS.lastArg.n == 3
+  and ctxS.lastArg.returnTo == "saved")
+check("meta 带 seed / 难度",
+  ctxS.lastArg.meta.seed == 111 and ctxS.lastArg.meta.difficulty == 4)
+
+-- 列表行要写出 seed（M25）：它是这一局唯一的身份，能拿去菜单的 Play a seed 重玩
+-- seed 列是定宽右对齐的（%10s），所以短种子前面会有空格
+check("列表行带 seed", string.find(sv:rowText(1), "seed%s+111") ~= nil)
+check("列表行带难度与结果",
+  string.find(sv:rowText(1), text.suitCount(4), 1, true) ~= nil
+  and string.find(sv:rowText(1), text.saved_won, 1, true) ~= nil)
+check("越界行返回空串（draw 不会拿到 nil）", sv:rowText(99) == "")
+
+-- 10 位种子必须原样写出来：%d 在 32 位 long 的平台上会截断，所以用 tostring
+local ctxBig = makeCtx(4, 4)
+archiveMod.save({ fakeEntry(9999999999, 2, "won", 1, 1765000200) }, ctxBig.archiveStore)
+local svBig = savedMod.new(ctxBig)
+svBig:enter()
+check("10 位种子完整显示", string.find(svBig:rowText(1), "seed%s+9999999999") ~= nil)
+
+-- 定宽右对齐：两行分数位数不同，seed 的起始列要落在同一处
+local ctxAl = makeCtx(4, 5)
+archiveMod.save({
+  fakeEntry(1111111111, 4, "won",  1, 1765000200),   -- score 500
+  fakeEntry(2222222222, 2, "lost", 1, 1765000300),
+}, ctxAl.archiveStore)
+local svAl = savedMod.new(ctxAl)
+svAl:enter()
+local l1, l2 = svAl:rowText(1), svAl:rowText(2)
+check("两行等长（各列定宽）", #l1 == #l2)
+check("seed 列起始位置一致",
+  string.find(l1, "seed", 1, true) == string.find(l2, "seed", 1, true))
+
+-- 归档复盘退出回 saved
+local rv = reviewMod.new(ctxS)
+ctxS.log = {}
+rv:enter(ctxS.lastArg)
+rv:keypressed("escape")
+check("归档复盘 Esc → saved", lastLog(ctxS) == "saved")
+check("归档复盘没有 fake live 牌局", rv.live == nil)
+
+-- 空归档
+local ctxE0 = makeCtx(4, 3)
+local sve = savedMod.new(ctxE0)
+sve:enter()
+check("空归档列表为空", #sve.entries == 0)
+sve:keypressed("return")
+check("空列表按 Enter 不切状态", #ctxE0.log == 0)
+
+-- --- 17.3 认输 New deal：有棋谱才问 ---
+local function buildLossCtx(seed, deals)
+  local c = makeCtx(4, seed)
+  local sm = statemachine.new({}, c)
+  c.sm = sm
+  sm.states.menu    = menu.new(c)
+  sm.states.playing = playing.new(c)
+  sm.states.resign  = resign.new(c)
+  sm.states.saveask = saveaskMod.new(c)
+  sm:set("playing")
+  local g = sm.states.playing.g
+  for _ = 1, deals do game.dealFromStock(g) end
+  return c, sm, g
+end
+
+local ctxK, smK, gK = buildLossCtx(5, 1)
+smK:set("resign", { game = gK })
+local nb = smK.states.resign.buttons[smK.states.resign.idxNew]
+smK:mousepressed(nb.x + 5, nb.y + 5, 1)
+check("有棋谱：New deal 先问存档", smK:is("saveask") == true)
+check("提示带着老牌局和 lost",
+  smK.states.saveask.g == gK and smK.states.saveask.result == "lost")
+check("提示的下一站是 playing", smK.states.saveask.next == "playing")
+check("认输仍然记了一局败",
+  ctxK.settings.games ~= nil and ctxK.settings.games[4] == 1)
+
+local sa = smK.states.saveask
+check("Save / Skip 都在面板内",
+  sa.buttons[1].x >= sa.px and sa.buttons[2].x + sa.buttons[2].w <= sa.px + sa.pw
+  and sa.buttons[1].y + sa.buttons[1].h <= sa.py + sa.ph)
+
+smK:mousepressed(sa.buttons[1].x + 5, sa.buttons[1].y + 5, 1)
+check("Save replay → 继续去 playing", smK:is("playing") == true)
+local kept = archiveMod.load(ctxK.archiveStore)
+check("归档里多了一条", #kept == 1)
+check("条目记录的是刚才那局",
+  kept[1] and kept[1].seed == gK.seed and kept[1].result == "lost"
+  and kept[1].moves == gK.moves and #kept[1].log == gK.moves)
+check("换了一副新牌", smK.states.playing.g.seed ~= gK.seed)
+
+-- 17.4 跳过
+local ctxSk, smSk, gSk = buildLossCtx(6, 2)
+smSk:set("resign", { game = gSk })
+local nb2 = smSk.states.resign.buttons[smSk.states.resign.idxNew]
+smSk:mousepressed(nb2.x + 5, nb2.y + 5, 1)
+check("有棋谱：先问", smSk:is("saveask") == true)
+smSk:keypressed("escape")
+check("Esc = 跳过，继续 playing", smSk:is("playing") == true)
+check("跳过后归档仍是空", #archiveMod.load(ctxSk.archiveStore) == 0)
+
+-- 17.5 空局不弹
+local ctxE, smE = (function()
+  local c = makeCtx(4, 7)
+  local sm = statemachine.new({}, c)
+  c.sm = sm
+  sm.states.playing = playing.new(c)
+  sm.states.resign  = resign.new(c)
+  sm.states.saveask = saveaskMod.new(c)
+  sm:set("playing")
+  return c, sm
+end)()
+
+smE:set("resign", { game = smE.states.playing.g })
+local nb3 = smE.states.resign.buttons[smE.states.resign.idxNew]
+smE:mousepressed(nb3.x + 5, nb3.y + 5, 1)
+check("空局 New deal 不弹提示、直接 playing", smE:is("playing") == true)
+
+-- --- 17.6 赢局离开结算屏：先问，再回菜单 ---
+local ctxW = makeCtx(4, 8)
+local smW = statemachine.new({}, ctxW)
+ctxW.sm = smW
+smW.states.menu    = menu.new(ctxW)
+smW.states.playing = playing.new(ctxW)
+smW.states.won     = won.new(ctxW)
+smW.states.saveask = saveaskMod.new(ctxW)
+smW:set("playing")
+local gW = smW.states.playing.g
+game.dealFromStock(gW)
+
+smW:set("won", { game = gW, difficulty = 4, score = gW.score, moves = gW.moves })
+smW:keypressed("escape")          -- Main menu
+check("赢了回菜单先问存档", smW:is("saveask") == true)
+check("提示是 won、下一站 menu",
+  smW.states.saveask.result == "won" and smW.states.saveask.next == "menu")
+
+smW:mousepressed(smW.states.saveask.buttons[1].x + 5,
+  smW.states.saveask.buttons[1].y + 5, 1)
+check("Save 后回到 menu", smW:is("menu") == true)
+local keptW = archiveMod.load(ctxW.archiveStore)
+check("赢局也进了归档", #keptW == 1 and keptW[1].result == "won")
+check("菜单现在多了 Saved deals", #smW.states.menu.buttons == 4)
+end
+
+testM24()
 
 -- 汇总
 print("")

@@ -115,8 +115,14 @@ function M.new(ctx)
         persist.recordResult(ctx.settings, s.g.difficulty, false)
         if ctx.saveSettings then ctx.saveSettings() end
       end
-      -- 不带 resume → playing:enter 抽新种子发一副牌（并覆盖 save.txt）
-      ctx.sm:set("playing")
+      -- M24：这局真打过就先问"要不要留复盘"，再开新牌。
+      -- 空局（logCursor == 0）没有什么可复盘，直接走。
+      if s.g and s.g.log and (s.g.logCursor or 0) > 0 then
+        ctx.sm:set("saveask", { game = s.g, result = "lost", next = "playing" })
+      else
+        -- 不带 resume → playing:enter 抽新种子发一副牌（并覆盖 save.txt）
+        ctx.sm:set("playing")
+      end
     end,
   }
 

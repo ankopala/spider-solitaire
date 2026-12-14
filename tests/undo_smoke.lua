@@ -140,7 +140,7 @@ check("移动后牌在目标列（第 1 列空、第 2 列 2 张）",
 game.undo(g2)
 check("撤销后整桌签名与移动前完全一致", stateSig(g2) == sig2)
 check("撤销后 moves 回滚到 0", g2.moves == 0)
-check("撤销后 score = 499（回滚到 500 再 -1，撤销不退移动那 1 分）", g2.score == 499)
+check("撤销后 score = 500（精确回到移动前；M23 起撤销不再扣 1 分）", g2.score == 500)
 check("撤销后 history 清空", game.undoDepth(g2) == 0)
 check("撤销后没有残留选中态", g2.selected == nil)
 check("撤销后 canUndo = false", game.canUndo(g2) == false)
@@ -207,7 +207,7 @@ check("撤销后 13 张牌回到列里（第 1 列 12 张、第 2 列 1 张）",
   #g5.tableau[1] == 12 and #g5.tableau[2] == 1)
 check("撤销后整桌签名与收组前一致", stateSig(g5) == sig5)
 check("撤销后全桌张数仍守恒", totalCards(g5) == total5)
-check("撤销后 score = 499（+100 随快照一起消失，撤销再 -1）", g5.score == 499)
+check("撤销后 score = 500（+100 随快照一起消失，精确还原）", g5.score == 500)
 check("撤销后 moves 回滚到 0", g5.moves == 0)
 
 -- ===== 6. 补牌 → 撤销 =====
@@ -223,7 +223,7 @@ check("补牌后 history = 1", game.undoDepth(g6) == 1)
 game.undo(g6)
 check("撤销后 stock 回 50 张", #g6.stock == 50)
 check("撤销后整桌签名一致（含取牌顺序 LIFO）", stateSig(g6) == sig6)
-check("撤销后 moves=0 score=499", g6.moves == 0 and g6.score == 499)
+check("撤销后 moves=0 score=500", g6.moves == 0 and g6.score == 500)
 
 -- ===== 7. 连续多次撤销回到开局 =====
 section("7. 连补 5 轮后连撤 5 次：回到开局")
@@ -240,7 +240,7 @@ for _ = 1, 5 do game.undo(g7) end
 check("5 次撤销后回到开局状态", stateSig(g7) == sig7)
 check("5 次撤销后 history 空", game.undoDepth(g7) == 0)
 check("5 次撤销后 moves=0", g7.moves == 0)
-check("5 次撤销后 score = 499（每次撤销扣 1，共 5 次）", g7.score == 499)
+check("5 次撤销后 score = 500（精确还原，撤销不扣分）", g7.score == 500)
 check("第 6 次撤销被拒绝", contains(game.undo(g7), "nothing to undo"))
 
 -- ===== 8. 栈上限 =====
@@ -409,6 +409,129 @@ check("撤销到底之后还能继续操作", (function()
   game.clickAt(g13, const.colX(1) + 20, const.TABLEAU_Y + 20)
   return totalCards(g13) == before
 end)())
+
+-- ===== 14. 重做（M23）：撤回的撤销 =====
+section("14. 重做：撤销之后能把那一步放回来，分数不漂")
+
+local g14 = emptyGame()
+g14.tableau[1] = one("spades", 9)
+g14.tableau[2] = one("hearts", 10)
+local sig14Before = stateSig(g14)
+
+game.tryMove(g14, 1, 1, 2)
+local sig14After = stateSig(g14)
+
+check("移动后 canRedo = false", game.canRedo(g14) == false)
+check("空重做栈给 nothing to redo", contains(game.redo(g14), "nothing to redo"))
+
+game.undo(g14)
+check("撤销后 canRedo = true、深度 1", game.canRedo(g14) == true and game.redoDepth(g14) == 1)
+check("撤销后整桌回到移动前", stateSig(g14) == sig14Before)
+check("撤销后 score 精确回到 500（M23：撤销不再扣 1 分）", g14.score == 500)
+
+local msg14 = game.redo(g14)
+check("重做返回 redo 提示", contains(msg14, "redo"))
+check("重做后整桌与移动后完全一致", stateSig(g14) == sig14After)
+check("重做后 moves / score 与移动后一致", g14.moves == 1 and g14.score == 499)
+check("重做后还能再撤销（真双向，不是一次性）",
+  game.canUndo(g14) == true and game.canRedo(g14) == false)
+
+-- 来回 5 次：分数不能漂（老实现"撤销 -1"在这里会每一次都掉 1 分）
+for _ = 1, 5 do
+  game.undo(g14)
+  game.redo(g14)
+end
+check("撤销→重做 5 回，整桌不变", stateSig(g14) == sig14After)
+check("撤销→重做 5 回，分数与步数不漂", g14.score == 499 and g14.moves == 1)
+
+game.undo(g14)
+check("撤到底 canUndo = false、canRedo = true",
+  game.canUndo(g14) == false and game.canRedo(g14) == true)
+game.redo(g14)
+check("重做回同一状态", stateSig(g14) == sig14After and g14.score == 499)
+
+-- 撤销之后走新的一步 → 重做栈作废（不能重做进一条已经不存在的分支）
+local g14b = emptyGame()
+g14b.tableau[1] = one("spades", 9)
+g14b.tableau[2] = one("hearts", 10)
+game.tryMove(g14b, 1, 1, 2)
+game.undo(g14b)
+check("撤销后有待重做", game.canRedo(g14b) == true)
+game.tryMove(g14b, 1, 1, 2)            -- 又走了一步（同一手也够用）
+check("新的一步之后重做栈被清空", game.canRedo(g14b) == false)
+
+-- 重做按钮：几何 + 点击链路
+local rx14 = const.REDO_X + const.REDO_W / 2
+local ry14 = const.REDO_Y + const.REDO_H / 2
+check("重做按钮中心命中 hitTestRedo", layout.hitTestRedo(rx14, ry14) == true)
+check("撤销按钮不命中 hitTestRedo", layout.hitTestRedo(ux, uy) == false)
+check("Undo / Redo 不重叠", const.UNDO_X + const.UNDO_W <= const.REDO_X)
+check("Redo 右沿不越过 Hint 按钮", const.REDO_X + const.REDO_W <= const.HINT_X)
+check("Redo 不在任何列的落点带里", layout.columnBandAt(rx14, ry14) == nil)
+
+local g14c = emptyGame()
+g14c.tableau[1] = one("spades", 9)
+g14c.tableau[2] = one("hearts", 10)
+game.tryMove(g14c, 1, 1, 2)
+game.undo(g14c)
+local msg14c = game.clickAt(g14c, rx14, ry14)
+check("点重做按钮 → 重做生效", game.canRedo(g14c) == false and #g14c.tableau[2] == 2)
+check("按钮点击的提示里带 redo", contains(msg14c, "redo"))
+
+-- ===== 15. 棋谱 + 复盘重放（M23）=====
+section("15. 棋谱：每一步都记下，重放能复原")
+
+local hint15 = require("src.hint")
+
+local g15 = game.new(4, makeRng(31415))
+check("开局棋谱为空", #g15.log == 0 and g15.logCursor == 0)
+
+local mv15 = hint15.findMove(g15)
+check("真实牌局里找得到一步", mv15 ~= nil)
+
+if mv15 then
+  game.tryMove(g15, mv15.from, mv15.index, mv15.to)
+  check("走一步后棋谱 1 条、游标 1", #g15.log == 1 and g15.logCursor == 1)
+
+  local a15 = g15.log[1]
+  check("棋谱条目记的是 move + from/index/to",
+    a15.kind == "move" and a15.from == mv15.from
+    and a15.index == mv15.index and a15.to == mv15.to)
+  check("棋谱条目带 count（搬了几张）", a15.count == mv15.count)
+end
+
+local n15 = g15.logCursor
+game.dealFromStock(g15)                -- 补一轮也是"一步"
+check("补牌记一条 deal", #g15.log == n15 + 1 and g15.log[#g15.log].kind == "deal")
+
+local sig15 = stateSig(g15)
+game.undo(g15)
+check("撤销只退游标，不删棋谱", g15.logCursor == n15 and #g15.log == n15 + 1)
+game.redo(g15)
+check("重做只进游标，牌桌复原", g15.logCursor == n15 + 1 and stateSig(g15) == sig15)
+
+-- 撤销之后走新的一步：游标之后的"未来"被截掉
+game.undo(g15)
+local cursor15 = g15.logCursor
+local len15    = #g15.log
+local mv15b    = hint15.findMove(g15)
+if mv15b then
+  game.tryMove(g15, mv15b.from, mv15b.index, mv15b.to)
+  check("新动作把游标之后的棋谱截断", #g15.log == cursor15 + 1 and #g15.log < len15 + 1)
+  check("截断后游标回到末尾", g15.logCursor == #g15.log)
+end
+
+-- 从开局重放：第 0 步 = 开局，最后一步 = 当前，且每步 moves == 步号
+local states15, steps15 = game.replayStates(g15)
+check("重放能走到当前游标", steps15 == g15.logCursor)
+check("第 0 步与开局一致", stateSig(states15[0]) == stateSig(g15.initial))
+check("最后一步与当前牌桌一致", stateSig(states15[steps15]) == stateSig(g15))
+
+local movesMatch = true
+for i = 0, steps15 do
+  if not states15[i] or states15[i].moves ~= i then movesMatch = false end
+end
+check("每一步的 moves 恰好等于步号", movesMatch)
 
 -- 汇总
 print("")

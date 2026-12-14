@@ -107,6 +107,12 @@ function M.hitTestUndo(vx, vy)
   return pointInRect(vx, vy, const.UNDO_X, const.UNDO_Y, const.UNDO_W, const.UNDO_H)
 end
 
+-- 鼠标是否落在重做按钮上？（M23）
+-- Undo / Redo 是两颗并排的按钮，几何仍然只从 const 取，改一次两边都跟着动。
+function M.hitTestRedo(vx, vy)
+  return pointInRect(vx, vy, const.REDO_X, const.REDO_Y, const.REDO_W, const.REDO_H)
+end
+
 -- 鼠标是否落在提示按钮上？（只在 button 模式下才画，但命中检测恒定存在）
 -- 同样是「画在哪、点在哪」共用一组常量。
 function M.hitTestHint(vx, vy)
