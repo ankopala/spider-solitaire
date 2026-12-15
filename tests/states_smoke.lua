@@ -354,7 +354,22 @@ plA.hintDirty = true
 plA:update(0.05)
 
 check("auto 模式：死局会被算出来", plA.hintKind == "stuck")
-check("auto 模式：底部提示条是 stuck", plA:notice() ~= nil and plA:notice().kind == "stuck")
+-- M26：stuckGame 是 stock 空 + 全翻开的封闭残局，deadend 能证明它赢不了 → dead
+check("auto 模式：封闭残局 → 提示条升级成 dead",
+  plA:notice() ~= nil and plA:notice().kind == "dead")
+check("dead 的文案直说赢不了", plA:notice().text == text.notice_dead)
+
+-- 同样 stuck，但牌面不封闭（有 stock 且留了空列 → 补不了牌）：
+-- deadend 不能证明，只能停留在弱一档的 stuck
+local plA2 = playing.new(makeCtx(2, 4243))
+plA2:enter()
+plA2.g = stuckGame()
+plA2.g.stock = { { suit = "spades", rank = 3, faceUp = false } }
+plA2.g.tableau[10] = {}
+plA2.hintDirty = true
+plA2:update(0.05)
+check("不封闭的 stuck 仍是 stuck（不谎报死局）", plA2.hintKind == "stuck")
+check("对应提示条也是 stuck", plA2:notice() ~= nil and plA2:notice().kind == "stuck")
 
 plA.g.selected = { col = 1, index = 1 }
 check("拿着选中的牌时不弹提示条", plA:notice() == nil)
@@ -374,11 +389,149 @@ check("button 模式：平时不弹提示条", plB:notice() == nil)
 
 plB:keypressed("h")
 check("button 模式按 H → 指向 Undo", plB.hint ~= nil and plB.hint.kind == "undo")
-check("此时底部才说那一句话", plB:notice() ~= nil and plB:notice().kind == "stuck")
+-- M27：死局搜索在 update 里分帧推进；小局面一帧就搜完
+plB:update(0)
+check("此时底部才说那一句话（封闭残局 → dead）",
+  plB:notice() ~= nil and plB:notice().kind == "dead")
 
 plB:update(const.HINT_HOLD + 0.1)
 check("高亮到点自动消失", plB.hint == nil)
 check("提示条跟着消失", plB:notice() == nil)
+
+-- M26：只剩「原路返回」那一手时，H 不该再指着它来回 —— 那是无限循环
+local function pingpongGame()
+  local g = {
+    tableau = {}, stock = {},
+    foundations = { spades = 0, hearts = 0, diamonds = 0, clubs = 0 },
+    score = 500, moves = 0, selected = nil, message = "",
+    history = {}, events = {}, difficulty = 2,
+  }
+  for i = 1, const.COLS do g.tableau[i] = {} end
+  g.tableau[1] = { { suit = "hearts", rank = 10, faceUp = true } }
+  g.tableau[2] = {
+    { suit = "spades", rank = 10, faceUp = true },
+    { suit = "spades", rank = 9, faceUp = true },
+  }
+  local fill = { 2, 4, 6, 2, 4, 6, 2, 4 }
+  for k = 1, 8 do
+    g.tableau[2 + k] = { { suit = "spades", rank = fill[k], faceUp = true } }
+  end
+  g.lastMove = { from = 1, to = 2 }      -- 上一步 col1 → col2；现在只剩 col2 → col1
+  return g
+end
+
+local ctxPP = makeCtx(2, 4244)
+ctxPP.settings.hintMode = "button"
+local plPP = playing.new(ctxPP)
+plPP:enter()
+plPP.g = pingpongGame()
+plPP:keypressed("h")
+check("只剩原路返回：H 指向 Undo，不再高亮往返那一手",
+  plPP.hint ~= nil and plPP.hint.kind == "undo")
+-- 这副牌 stock 空、全部翻开 → 封闭残局，deadend 能证明赢不了
+plPP:update(0)
+check("提示条升级成 dead", plPP:notice() ~= nil and plPP:notice().kind == "dead")
+
+-- M26：多个候选时，reverse 那一手也不该在连按 H 的循环里出现
+local function pingpongEscapeGame()
+  local g = {
+    tableau = {}, stock = {},
+    foundations = { spades = 0, hearts = 0, diamonds = 0, clubs = 0 },
+    score = 500, moves = 0, selected = nil, message = "",
+    history = {}, events = {}, difficulty = 2,
+  }
+  for i = 1, const.COLS do g.tableau[i] = {} end
+  g.tableau[1] = { { suit = "hearts", rank = 10, faceUp = true } }
+  g.tableau[2] = {
+    { suit = "spades", rank = 10, faceUp = true },
+    { suit = "spades", rank = 9, faceUp = true },
+  }
+  local fill = { 2, 4, 6, 2, 4, 6, 2, 4 }
+  for k = 1, 8 do
+    g.tableau[2 + k] = { { suit = "spades", rank = fill[k], faceUp = true } }
+  end
+  g.tableau[3] = { { suit = "spades", rank = 8, faceUp = true } }
+  g.tableau[4] = {
+    { suit = "clubs", rank = 8, faceUp = false },
+    { suit = "diamonds", rank = 7, faceUp = true },
+  }
+  g.lastMove = { from = 1, to = 2 }     -- 上一步 col1 → col2
+  return g
+end
+
+local ctxPE = makeCtx(2, 4245)
+ctxPE.settings.hintMode = "button"
+local plPE = playing.new(ctxPE)
+plPE:enter()
+plPE.g = pingpongEscapeGame()
+plPE:keypressed("h")
+local peAll = #require("src.hint").findMoves(plPE.g)
+check("含 reverse 的多候选：total 不把 reverse 算进去",
+  plPE.hint ~= nil and peAll >= 2 and plPE.hint.total == peAll - 1)
+
+local peSeen, peBad = {}, false
+for _ = 1, 4 do
+  plPE:keypressed("h")
+  if plPE.hint and plPE.hint.kind == "move" then
+    local m = plPE.hint.move
+    peSeen[m.from .. ">" .. m.to] = true
+    if m.reverse then peBad = true end
+  end
+end
+check("循环里从不出道上一步的逆操作", peBad == false)
+
+-- M26：button 模式也有这个能力 —— stall（有候选但翻不了牌、补不了牌）且能证明死局时，
+-- 按 H 直接说赢不了，而不是循环给候选高亮（用户就是被这个坑到的：15 个候选转圈）
+local function stallDeadGame()
+  local g = {
+    tableau = {}, stock = {},
+    foundations = { spades = 0, hearts = 0, diamonds = 0, clubs = 0 },
+    score = 500, moves = 0, selected = nil, message = "",
+    history = {}, events = {}, difficulty = 2,
+  }
+  for i = 1, const.COLS do g.tableau[i] = {} end
+  g.tableau[1] = { { suit = "spades", rank = 5, faceUp = true } }
+  g.tableau[2] = { { suit = "spades", rank = 6, faceUp = true } }
+  local fill = { 2, 4, 6, 8, 10, 2, 4, 6 }
+  for k = 1, 8 do
+    g.tableau[2 + k] = { { suit = "spades", rank = fill[k], faceUp = true } }
+  end
+  return g
+end
+
+local ctxSD = makeCtx(2, 4246)
+ctxSD.settings.hintMode = "button"
+local plSD = playing.new(ctxSD)
+plSD:enter()
+plSD.g = stallDeadGame()
+plSD:keypressed("h")
+check("stall 且能证明死局：按 H 不给候选（先落 undo 分支）",
+  plSD.hint ~= nil and plSD.hint.kind == "undo")
+check("搜索还没跑：先按未知处理（hint.dead 还是 false）", plSD.hint.dead == false)
+check("按 H 起了一个后台搜索任务", plSD.deadTask ~= nil)
+plSD:update(0)                            -- M27：后台搜索分帧推进，小局面一帧就完
+check("搜完之后 hint.dead 亮起", plSD.hint.dead == true)
+check("对应提示条是 dead", plSD:notice() ~= nil and plSD:notice().kind == "dead")
+
+-- M27：搜索还在跑的那段时间 —— 提示条说 checking，而且 undo 提示不该按 3 秒过期
+-- （真 task 小局面一帧就结束，测不到中间态；用一个永不完成的假 task）
+local ctxCK = makeCtx(2, 4247)
+ctxCK.settings.hintMode = "button"
+local plCK = playing.new(ctxCK)
+plCK:enter()
+plCK.g = stallDeadGame()
+plCK:keypressed("h")
+plCK.deadTask = { step = function() return nil end }
+plCK.hint.dead = false
+check("搜索中：提示条是 checking",
+  plCK:notice() ~= nil and plCK:notice().text == text.notice_checking)
+plCK:update(const.HINT_HOLD + 1)
+check("搜索中：undo 提示不按 HOLD 过期", plCK.hint ~= nil)
+
+plCK.deadTask = { step = function() return "dead" end }
+plCK:update(0)
+check("完成后：hint.dead 亮起", plCK.hint ~= nil and plCK.hint.dead == true)
+check("完成后：提示条是 dead", plCK:notice() ~= nil and plCK:notice().kind == "dead")
 
 -- ===== 4c. 连按 H：在候选之间循环（M14）=====
 section("4c. 连按 H 在候选之间循环")
@@ -409,6 +562,12 @@ local function cycleGame(multi)
     for k = 1, #fill do
       g.tableau[2 + k] = { { suit = "spades", rank = fill[k], faceUp = true } }
     end
+  end
+
+  -- M26：stock 非空。这牌局只剩十几张，没有 stock 就是封闭死局 ——
+  -- 新语义下按 H 会直接说赢不了，测不到"候选循环"。
+  for k = 1, 10 do
+    g.stock[#g.stock + 1] = { suit = "spades", rank = (k % 13) + 1, faceUp = false }
   end
   return g
 end
@@ -460,10 +619,11 @@ check("真走一步后高亮被清掉", plC.hint == nil)
 check("真走一步后候选列表作废", plC.hintListDirty == true and plC.g.moves == 1)
 
 plC:keypressed("h")
-check("重算后回到第 1 个", plC.hint.index == 1 and plC.hint.total == 3)
--- ⚠ 这里不能断言"落空列 col1 排第一"：那一手是上一步的逆操作（-500），
---    它排最后而不是最前。第一名是 9♠ 落到另一个 10 上（0 分）。
-check("重算后的首选来自新牌桌（col2 的 9♠）", plC.hint.move.from == 2 and plC.hint.move.index == 2)
+-- M27：走完那一步后 col1 空了 → 10 列不全非空，补不了牌；
+-- 剩下的候选也都翻不了牌 → status 是 stall → 按 H 不再给候选循环，落进 undo 分支。
+-- （「reverse 不计入循环」由后面 pingpongEscapeGame 那条覆盖）
+check("空列 + stall：按 H 不给候选，落 undo 分支",
+  plC.hint ~= nil and plC.hint.kind == "undo" and plC.hint.stall == true)
 
 -- 只有一条路时不显示 1 / 1（对玩家没有信息量）
 local ctxD = makeCtx(2, 4242)

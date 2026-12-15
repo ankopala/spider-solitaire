@@ -18,6 +18,7 @@
 local const  = require("const")
 local anim   = require("src.anim")
 local card   = require("src.card")
+local deadend = require("src.deadend")     -- M26：封闭残局的死局证明
 local dev    = require("src.dev")          -- M13：只在 ctx.dev 为真时用到
 local game   = require("src.game")
 local hint   = require("src.hint")
@@ -31,6 +32,13 @@ local M = {}
 
 -- 胜利后稍等一会儿再切到结算屏：让玩家看清最后那一组被收走
 local WIN_DELAY = 0.8
+
+-- ===== 后台死局搜索（M27）=====
+-- 有的残局要搜 10 万个状态才穷尽（一次跑完 5 秒，界面会冻住）。
+-- 所以拆到 update 里每帧喂一小片：200 个状态 ≈ 11ms，只在 stall/stuck 的残局才有。
+-- 预算给到 25 万 —— 后台跑，大一点也只是多花几秒；超了就照旧 unknown。
+local DEADEND_STEP        = 200
+local DEADEND_ASYNC_BUDGET = 250000
 
 -- ===== 发牌的唯一入口（M12）=====
 --
@@ -61,6 +69,9 @@ function M.new(ctx)
 
     hint      = nil,        -- M9 button 模式：{ kind = "move"|"stock"|"undo", move, t }
     hintKind  = "moves",    -- M9 auto 模式：当前三档状态 moves / deal / stuck
+    deadKind  = nil,        -- M26：stall/stuck 时 deadend 的结论，只有 "dead" 或 nil
+    deadTask  = nil,        -- M27：正在后台推进的 deadend 搜索任务
+    deadTaskGame = nil,     -- 这份任务属于哪个 g（换牌桌就作废）
     hintDirty = true,       -- 牌桌变过 → 等动画播完就重算一次
     clock     = 0,          -- 累计时间，给提示条的描边呼吸用
 
@@ -150,6 +161,7 @@ function M.new(ctx)
     self.winTimer  = 0
     self.hint      = nil
     self.hintKind  = "moves"
+    self.deadKind  = nil
     self.hintDirty = true
     self:invalidateHintList()
 
@@ -206,6 +218,22 @@ function M.new(ctx)
     self.hintIndex     = 0
     self.hintListGame  = nil
     self.hintListDirty = true
+    self.hintListDead  = nil           -- M26：死局结论跟着列表一起作废
+    -- M27：后台死局搜索也跟着牌桌一起作废（牌都不同了，旧结论不算数）
+    self.deadKind      = nil
+    self.deadTask      = nil
+    self.deadTaskGame  = nil
+  end
+
+  -- M27：确保有一个"这局是不是死局"的后台搜索在跑（只建一次）。
+  -- 牌桌变了由 invalidateHintList 作废；前提不满足（stock 非空）时 newTask 返回 nil。
+  function s:ensureDeadTask()
+    if self.deadKind == "dead" then return end
+    if self.deadTask and self.deadTaskGame == self.g then return end
+    local t = deadend.newTask(self.g, { budget = DEADEND_ASYNC_BUDGET })
+    if t then
+      self.deadTask, self.deadTaskGame = t, self.g
+    end
   end
 
   -- 一步操作之后调用：只有 moves 真的动了才作废。
@@ -264,10 +292,30 @@ function M.new(ctx)
     end
 
     local list  = self.hintList
+
+    -- M26：reverse（上一步的逆操作）不参与连按 H 的循环。
+    -- 它拿了 -500，必定排在列表尾部 —— 但 #list 仍把它数进去，
+    -- 于是按 H 转一圈会转到那一手（"三个候选互相循环"就是这么来的）。
     local total = #list
+    while total > 0 and list[total].reverse do
+      total = total - 1
+    end
+
     local status = hint.status(g, list)   -- 传表，避免重复扫描
 
-    if total > 0 then
+    -- M26/M27：stall / stuck 时看后台死局搜索的结果；还没算完就按"未知"处理，
+    -- 让它继续在 update 里推进（这里不再同步跑 —— 大残局要好几秒，界面会冻住）。
+    local dead = false
+    if status == "stall" or status == "stuck" then
+      dead = (self.deadKind == "dead")
+      if not dead then self:ensureDeadTask() end
+    end
+
+    -- 只剩「原路返回」的那一手不算答案 —— 照它走，下一手又只能走回来，
+    -- 就成了 A→B→A 的无限循环。所以它和"没有候选"一样落到 stock / undo 两个分支里。
+    -- M27：status 是 stall 时也一律走 stock/undo 分支（先是弱一点的 stall 文案，
+    -- 后台搜完证明 dead 再把 hint.dead 点亮）—— 不再让人看一堆翻不了牌的候选。
+    if total > 0 and status == "moves" then
       -- ⚠ 必须先判 total > 0 再取模：0 % 0 在 Lua 里是运行时错误。
       --   列表为空时走下面的 stock / undo 分支。
       local i = self.hintIndex % total + 1
@@ -281,7 +329,12 @@ function M.new(ctx)
       print("[hint] no card moves - deal a round from the stock")
     else
       self.hint = { kind = "undo", t = 0, index = 0, total = 0 }
-      print("[hint] no moves and no deals - undo is the way out")
+      -- M26：封闭残局能【证明】赢不了时把话说死；否则保留原来的弱措辞
+      self.hint.dead  = dead
+      self.hint.stall = (status == "stall")
+      print(dead
+        and "[hint] this deal cannot be won (closed endgame searched)"
+        or  "[hint] no moves and no deals - undo is the way out")
     end
   end
 
@@ -314,6 +367,12 @@ function M.new(ctx)
     if self:mode() == "auto" then
       if self.hintKind == "deal" then
         return { kind = "deal", text = string.format(text.notice_deal, game.dealsLeft(g)) }
+      elseif self.deadKind == "dead" then
+        -- M26：封闭残局搜完确认赢不了 —— 这才是能说"死局"的场合
+        return { kind = "dead", text = text.notice_dead, clock = self.clock }
+      elseif self.deadTask then
+        -- M27：还在后台搜 —— 先告诉玩家在做什么，别让人干等
+        return { kind = "stall", text = text.notice_checking, clock = self.clock }
       elseif self.hintKind == "stall" then
         -- stall：还能走，但一手都翻不了新牌 —— 也就是不会再有任何新信息进来。
         return { kind = "stall", text = text.notice_stall, clock = self.clock }
@@ -325,6 +384,15 @@ function M.new(ctx)
 
     -- button 模式平时什么都不弹；只有"问了一句、答案是撤销"时才短暂说那句话
     if self.hint and self.hint.kind == "undo" then
+      if self.hint.dead then
+        return { kind = "dead", text = text.notice_dead }
+      end
+      if self.deadTask then
+        return { kind = "stall", text = text.notice_checking }
+      end
+      if self.hint.stall then
+        return { kind = "stall", text = text.notice_stall }
+      end
       return { kind = "stuck", text = text.notice_stuck }
     end
     return nil
@@ -336,9 +404,14 @@ function M.new(ctx)
     self.clock = self.clock + dt
 
     -- 提示高亮会自己过期（M9）
+    -- M27：如果这条 undo 提示背后还有后台死局搜索在跑，就让它留着 ——
+    -- 搜完（可能要几秒）要把它升级成 dead 文案，提前熄掉玩家就看不到了。
     if self.hint then
       self.hint.t = self.hint.t + dt
-      if self.hint.t >= const.HINT_HOLD then self.hint = nil end
+      if self.hint.t >= const.HINT_HOLD
+         and not (self.hint.kind == "undo" and self.deadTask) then
+        self.hint = nil
+      end
     end
 
     -- 把 game 层刚产生的事件搬进动画队列（M8）。
@@ -358,6 +431,34 @@ function M.new(ctx)
        and not anim.busy(self.anim) and not game.isWon(self.g) then
       self.hintKind  = hint.status(self.g)
       self.hintDirty = false
+
+      if self.hintKind ~= "stall" and self.hintKind ~= "stuck" then
+        self.deadKind = nil
+        self.deadTask = nil
+      elseif self.deadKind ~= "dead" then
+        -- M27：不再同步 deadend.check（大残局要好几秒），起一个后台任务慢慢搜。
+        -- 只有证明 dead 才记，超预算 / stock 没空 → 保持 nil，绝不谎报死局。
+        self:ensureDeadTask()
+      end
+    end
+
+    -- M27：推进后台死局搜索（两种模式共用）。每帧只喂一小片，不卡帧。
+    if self.deadTask then
+      if self.deadTaskGame ~= self.g then
+        self.deadTask = nil                       -- 换了牌桌/换了一局
+      else
+        local r = self.deadTask:step(DEADEND_STEP)
+        if r then
+          self.deadTask = nil
+          if r == "dead" then
+            self.deadKind = "dead"
+            -- button 模式：玩家可能刚按过 H（hint 还亮着），立刻把提示条升级成 dead
+            if self.hint and self.hint.kind == "undo" then
+              self.hint.dead = true
+            end
+          end
+        end
+      end
     end
 
     -- M15：动画挡下的 Esc 请求在这里兑现。

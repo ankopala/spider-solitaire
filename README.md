@@ -26,7 +26,11 @@ primitives, so the whole game is code plus one font.
   keep a replay. Saved deals live on the main menu and open in the same review
   screen. The newest 20 are kept, and each row ends with that deal's seed.
 - **Hints** — auto mode speaks up when nothing moves; button mode waits for `H`.
-  Press `H` again to walk through every candidate.
+  Press `H` again to walk through every candidate. When the stock is empty
+  and the deal is provably unwinnable, the bottom bar says so outright
+  instead of suggesting a back-and-forth shuffle. A big endgame can need
+  tens of thousands of states to prove; the bar shows a `checking...` line
+  while that runs in the background, so the window never freezes.
 - **Seeds** — every deal has a 10-digit seed. Copy it from the Esc, Resign or win
   panel, paste it on the seed screen, and the same 104 cards come back.
 - **Stats** — Microsoft scoring (500 to start, −1 per move, +100 per run), with
@@ -189,6 +193,7 @@ src/
   game.lua          tableau, stock, foundations, undo/redo, move log
   layout.lua        virtual coordinates and hit testing
   hint.lua          candidate scan and ranking
+  deadend.lua       exhaustive dead-end check for closed endgames
   seed.lua          seed range, formatting, paste parsing
   persist.lua       settings encoding and decoding
   savegame.lua      the autosave of the current deal
@@ -207,7 +212,7 @@ assets/fonts/       DejaVu Sans (under its own licence)
 
 ## Tests
 
-Twelve scripts, 1243 assertions, no framework:
+Thirteen scripts, 1289 assertions, no framework:
 
 ```sh
 for f in tests/*_smoke.lua; do lua "$f"; done
@@ -215,8 +220,8 @@ for f in tests/*_smoke.lua; do lua "$f"; done
 
 Each one prints `RESULT: N passed, 0 failed`. They cover dealing, legality, set
 completion, stock rules, undo and redo, replay, the saved-deal archive, animation
-invariants, hint ranking, persistence, the autosave format, seed handling and the
-state machine.
+invariants, hint ranking, the dead-end search, persistence, the autosave format,
+seed handling and the state machine.
 
 ## Development keys
 

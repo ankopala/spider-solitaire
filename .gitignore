@@ -15,10 +15,14 @@ dist/
 .workbuddy/
 .idea/
 .vscode/
+# 外部工具留下的临时产物（二进制，和项目无关；删了还会再冒出来）
+*.miora
 
 # ---- LÖVE 存档 ----
 # 正常落在 ~/Library/Application Support/LOVE/spider/，但在项目目录内启动、
-# 或改过 t.identity 时可能落到本地。里面是个人分数、胜率，以及正打到一半的牌局。
+# 或改过 t.identity 时可能落到本地。里面是个人分数、胜率、正打到一半的牌局，
+# 以及已结束战局的归档（archive.txt，M24）。
 settings.txt
 save.txt
+archive.txt
 *.tmp

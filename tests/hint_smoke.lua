@@ -326,6 +326,22 @@ local m11b = hint.findMove(pingpongBoard(false))
 check("只剩原路返回时仍然给答案（宁可给笨答案，也不谎报无路）",
   m11b ~= nil and m11b.from == 2 and m11b.to == 1)
 
+-- M26：但 status 认得出「这手走了等于没走」—— 只剩原路返回就算 stall，
+-- 否则提示会指着 3 挪过去、下一手再指着 3 挪回来，无限循环。
+check("只剩原路返回的那一手带 reverse 标记", m11b ~= nil and m11b.reverse == true)
+check("只剩原路返回 → status 是 stall（不是 moves）",
+  hint.status(pingpongBoard(false)) == "stall")
+check("有别的走法时，选中的那一手不是 reverse",
+  (function()
+    local m = hint.findMove(pingpongBoard(true))
+    return m ~= nil and not m.reverse
+  end)())
+
+local g11d = pingpongBoard(false)
+stockUp(g11d, 10)
+check("只剩原路返回但还能补牌 → deal（别叫人原地转圈，去补牌）",
+  hint.status(g11d) == "deal")
+
 -- 补牌之后"上一步"就该失效：牌桌 10 列全变了，谈"搬回去"没有意义
 local g11c = game.new(4, makeRng(4242))
 g11c.lastMove = { from = 1, to = 2 }

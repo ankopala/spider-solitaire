@@ -614,8 +614,12 @@ function M.drawNotice(notice)
 
   -- stuck 用功能色描边并轻微呼吸（这是个"要你动手"的信号）；
   -- stall 也用暖色，但呼吸更浅更慢 —— 它是"没新信息了"，不是"没路了"；
+  -- dead（M26）是证明过的死局：比 stuck 再重一档，呼吸更快、颜色更实；
   -- deal 只是提示还能做什么，安静地描一道灰边就够。
-  if notice.kind == "stuck" then
+  if notice.kind == "dead" then
+    local k = 0.62 + 0.32 * math.sin((notice.clock or 0) * 2.6)
+    setColorA(const.COLOR_REJECT, k)
+  elseif notice.kind == "stuck" then
     local k = 0.55 + 0.28 * math.sin((notice.clock or 0) * 2.2)
     setColorA(const.COLOR_REJECT, k)
   elseif notice.kind == "stall" then

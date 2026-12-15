@@ -103,6 +103,10 @@ M.notice_stuck = "out of moves - Z to undo, Esc for the menu"
 -- stall：还有牌可动，但没有一手能翻开新牌（也就没有任何新信息可能进来）。
 -- 措辞刻意不说 "dead"：这需要搜索才能断言，静态判定说不准。
 M.notice_stall = "no move turns over a new card - undo, or resign"
+-- M26：deadend 把封闭残局搜完、能【证明】赢不了时才用这一句。
+M.notice_dead  = "this deal cannot be won - undo, or resign"
+-- M27：后台死局搜索进行中（大残局要搜几万个状态，分帧跑）。
+M.notice_checking = "checking whether this deal can still be won..."
 
 -- 连按 H 循环候选时的定位（M14）。参数：第几个, 一共几个
 M.hint_count = "hint %d / %d  -  H for the next"

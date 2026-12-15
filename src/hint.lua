@@ -124,10 +124,14 @@ local function scan(g, collect)
               local s = scoreOf(g, move)
 
               -- 上一步刚把这叠牌从 d 搬到 c，现在又想搬回去 → 纯粹往返。
-              -- -500 保证它排在所有候选最后；但真没别的可走时还是会被选中。
-              if avoid and avoid.from == move.to and avoid.to == move.from then
+              -- -500 保证它排在所有候选最后；但真没别的可走时它还是会被选中。
+              -- M26：给它一个 reverse 标记，status 据此认出"这手走了等于没走"，
+              -- 不再把它当成有效进展（否则提示会指着 3 挪过去、再指着 3 挪回来）。
+              local reverse = avoid and avoid.from == move.to and avoid.to == move.from
+              if reverse then
                 s = s - 500
               end
+              move.reverse = reverse or nil
 
               move.score = s
               if collect then list[#list + 1] = move end
@@ -177,9 +181,12 @@ end
 --   "stall"  还有牌可动，但没有一手能翻开新牌，也补不了牌
 --            —— 这才是玩家说的"提示让我 A→B 再 B→A"的真正处境：
 --               牌没死，只是在正面牌之间来回挪，永远翻不出新东西。
+--            M26：**唯一能走的还是上一步的逆操作**（move.reverse）也算 stall ——
+--               那一步走下去，下一手又只能走回来，等于原地转圈。
 --               措辞上刻意说"翻不出新牌"而不是"死局"：这需要搜索才能断言，
 --               静态判定说不准（挪几步之后某列可能就露出背面牌了）。
---   "deal"   没牌可动，但可以补牌 —— 补牌本身是合法动作，不该说人家死了
+--               真要断言"赢不了"，交给 src/deadend.lua 的封闭残局搜索。
+--   "deal"   没牌可动（或只能原路返回），但可以补牌 —— 补牌是合法动作
 --   "stuck"  既没牌可动，也补不了牌
 -- list 可选：由 M.findMoves(g) 得到、且必须来自同一个 g。
 -- 传了就不重复扫描（requestHint 已经拿到整张表了）。
@@ -196,6 +203,13 @@ function M.status(g, list)
   end
 
   if move then
+    -- 只剩原路返回（move.reverse 是最高分，说明连它都被 -500 压过之后仍是第一）：
+    -- 这手走了等于没走。能补牌就补牌，不能补就是 stall。
+    if move.reverse then
+      if game.canDealFromStock(g) then return "deal", nil end
+      return "stall", move
+    end
+
     if move.flips then return "moves", move end
 
     -- 不能翻牌，但还能补牌 → 补牌本身会翻开 10 张新牌，别急着吓人
