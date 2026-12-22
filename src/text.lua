@@ -97,13 +97,12 @@ M.redo     = "Redo"
 M.redo_key = "Y"        -- Ctrl+Y 同样有效（和 Z / Ctrl+Z 对称）
 
 -- ===== 底部提示条（auto 模式下替代上一步的 message）=====
--- "moves" 不显示任何东西，所以这里只有三条。
+-- "moves" 不显示任何东西。
 M.notice_deal  = "nothing to move - deal a round from the stock (%d left)"
 M.notice_stuck = "out of moves - Z to undo, Esc for the menu"
--- stall：还有牌可动，但没有一手能翻开新牌（也就没有任何新信息可能进来）。
--- 措辞刻意不说 "dead"：这需要搜索才能断言，静态判定说不准。
-M.notice_stall = "no move turns over a new card - undo, or resign"
 -- M26：deadend 把封闭残局搜完、能【证明】赢不了时才用这一句。
+-- M29：去掉了旧的 stall 文案 —— 那个静态判断（"现在没有一手翻牌"）会被读成判决，
+-- 但实测那局后来搜出了能赢的线；只有证明过的 dead 才说赢不了。
 M.notice_dead  = "this deal cannot be won - undo, or resign"
 -- M27：后台死局搜索进行中（大残局要搜几万个状态，分帧跑）。
 M.notice_checking = "checking whether this deal can still be won..."

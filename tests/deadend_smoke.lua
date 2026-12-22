@@ -172,6 +172,17 @@ put(gFlip, 2, { { suit = "spades", rank = 1, faceUp = false }, card("hearts", 3)
 check("需要先翻牌才能收最后一组 → win",
   deadend.check(gFlip) == "win")
 
+-- 源列也可能凑成一组（game.collectCompleteSets 扫所有列）：
+-- col1 = K♠..A♠ 上面还压着一张 3♥；把 3♥ 搬到 col2 的 4♦ 上 → 源列露出 K..A 被收走。
+local gSrc = emptyGame()
+gSrc.foundations.spades = 4
+gSrc.foundations.hearts = 3
+put(gSrc, 1, run("spades"))
+put(gSrc, 1, { card("hearts", 3) })
+put(gSrc, 2, { card("diamonds", 4) })
+check("源列搬走尾巴露出的完整组也会被收走 → win",
+  deadend.check(gSrc) == "win")
+
 -- ===== 4. 列顺序无关（规范化） =====
 section("4. 列的顺序不影响结论（规范化）")
 

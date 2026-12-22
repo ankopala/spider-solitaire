@@ -326,11 +326,12 @@ local m11b = hint.findMove(pingpongBoard(false))
 check("只剩原路返回时仍然给答案（宁可给笨答案，也不谎报无路）",
   m11b ~= nil and m11b.from == 2 and m11b.to == 1)
 
--- M26：但 status 认得出「这手走了等于没走」—— 只剩原路返回就算 stall，
--- 否则提示会指着 3 挪过去、下一手再指着 3 挪回来，无限循环。
+-- M26：只剩原路返回（走了等于没走）不算候选；
+-- M29：去掉了 stall 档 —— 它现在是 stuck（没有别的候选），照样不出提示。
 check("只剩原路返回的那一手带 reverse 标记", m11b ~= nil and m11b.reverse == true)
-check("只剩原路返回 → status 是 stall（不是 moves）",
-  hint.status(pingpongBoard(false)) == "stall")
+check("只剩原路返回 → status 是 stuck（不是 moves）",
+  hint.status(pingpongBoard(false)) == "stuck")
+check("只剩原路返回 → hasProgress 为假", hint.hasProgress(pingpongBoard(false)) == false)
 check("有别的走法时，选中的那一手不是 reverse",
   (function()
     local m = hint.findMove(pingpongBoard(true))
@@ -348,8 +349,11 @@ g11c.lastMove = { from = 1, to = 2 }
 game.dealFromStock(g11c)
 check("补牌会清掉 lastMove", g11c.lastMove == nil)
 
--- ===== 12. stall：有牌可动，但一手翻牌的都没有 =====
-section("12. stall：只剩无意义的挪动")
+-- ===== 12. 没有立刻进展的候选：仍算 moves（M29 去掉 stall 档）=====
+-- M29：旧 stall（"有牌可动但一手都不能翻牌/收组"）只是 1-ply 静态判断，
+-- 会被误读成"没救了"；用户那局第 37 步后来被搜出能赢。现在有合法候选就给候选，
+-- 只有 deadend 证明后 playing 才说赢不了；hasProgress 只用来决定要不要后台搜死局。
+section("12. 没有立刻进展的候选仍是 moves")
 
 local function stallBoard()
   local g = emptyGame()
@@ -363,18 +367,78 @@ end
 
 local g12 = stallBoard()
 check("确实有牌可动（不是 stuck）", hint.findMove(g12) ~= nil)
-check("但一手都翻不了牌 + stock 空 → stall", hint.status(g12) == "stall")
+check("没有一手能翻牌/收组，但 status 仍是 moves", hint.status(g12) == "moves")
+check("hasProgress 为假（只影响是否后台搜死局，不影响给候选）",
+  hint.hasProgress(g12) == false)
 
 local g12b = stallBoard()
 stockUp(g12b, 10)
-check("还能补牌时不算 stall（补牌本身会翻开 10 张新牌）",
-  hint.status(g12b) == "moves")
+check("还能补牌时候选仍是 moves", hint.status(g12b) == "moves")
 
 local g12c = emptyGame()
 put(g12c, 9, { { suit = "clubs", rank = 9, faceUp = false }, card("hearts", 8) })
 put(g12c, 10, { card("clubs", 9) })
 check("有能翻牌的走法 → moves（哪怕 stock 是空的）",
   hint.status(g12c) == "moves")
+check("能翻牌 → hasProgress 为真", hint.hasProgress(g12c) == true)
+
+-- ===== 12b. 收组也是进展（M28）=====
+-- 用户存档（seed=3238322181）第 43 步出现过：明明有一手能收组（收组会翻开下面的牌），
+-- hint.status 却报 stall —— 因为 flips 只看"搬走露出源列背面牌"，漏了"凑成一组"。
+section("12b. 收组也是进展：凑成一组也能翻开下面的牌")
+
+-- col1 = 黑桃 K..2（12 张）；col2 = A♠ —— 落到 col1 的 2♠ 上就凑齐 K..A、自动收走。
+local function collectBoard()
+  local g = emptyGame()
+  local run = {}
+  for r = 13, 2, -1 do run[#run + 1] = card("spades", r) end
+  put(g, 1, run)
+  put(g, 2, { card("spades", 1) })
+  local fill = { 2, 4, 6, 8, 10, 12, 2, 4 }
+  for k = 1, #fill do
+    put(g, 2 + k, { card("spades", fill[k]) })
+  end
+  return g
+end
+
+local gCOLL = collectBoard()
+local mCOLL = hint.findMove(gCOLL)
+check("收组的那一手带 collects 标记",
+  mCOLL ~= nil and mCOLL.collects == true
+  and mCOLL.from == 2 and mCOLL.index == 1 and mCOLL.to == 1)
+check("收组算进展 → status 是 moves", hint.status(gCOLL) == "moves")
+check("收组也算 hasProgress", hint.hasProgress(gCOLL) == true)
+check("findMoves 的每个候选都有 collects 布尔字段",
+  (function()
+    local l = hint.findMoves(collectBoard())
+    for _, m in ipairs(l) do
+      if type(m.collects) ~= "boolean" then return false end
+    end
+    return #l > 1
+  end)())
+check("真走这一手 → 收组成功（foundation +1）",
+  (function()
+    local g2 = collectBoard()
+    game.tryMove(g2, mCOLL.from, mCOLL.index, mCOLL.to)
+    return game.foundationTotal(g2) == 1
+  end)())
+check("普通接续的 collects 是 false",
+  (function()
+    local m = hint.findMove(stallBoard())
+    return m ~= nil and m.collects == false
+  end)())
+
+-- 源列搬走一段后露出列尾完整组也算 collects（game.collectCompleteSets 扫所有列）
+local gSC = emptyGame()
+local scRun = {}
+for r = 13, 1, -1 do scRun[#scRun + 1] = card("spades", r) end
+put(gSC, 1, scRun)
+put(gSC, 1, { card("hearts", 3) })
+put(gSC, 2, { card("diamonds", 4) })
+local mSC = hint.findMove(gSC)
+check("源列露出完整组的搬法带 collects 标记",
+  mSC ~= nil and mSC.from == 1 and mSC.index == 14 and mSC.collects == true)
+check("源列收组也算 hasProgress", hint.hasProgress(gSC) == true)
 
 -- ===== 13. 按钮几何 =====
 section("10. 提示按钮的几何")

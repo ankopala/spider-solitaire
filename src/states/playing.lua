@@ -5,8 +5,8 @@
 --
 -- 键盘：
 --   Esc  有选中 → 取消选中；没有选中 → 打开"离开确认"面板（M15，不再直接回菜单）
---   Z    撤销（Ctrl+Z 也走这里；底部还有个可点的 Undo 按钮）
---   Y    重做（Ctrl+Y 也走这里；M23，撤回"刚才的撤回"）
+--   Z    撤销（Ctrl+Z / U 也走这里；按住不放会越撤越快，M30）
+--   Y    重做（Ctrl+Y 也走这里；按住不放会越重做越快，M30）
 --   V    复盘（M23）：把这一局从头回放一遍
 --   H    要一次提示（两种模式都有效；button 模式下底部也有个 Hint 按钮）
 --   R    重新发牌（调试用）      D 终端打印牌桌      F1 调试浮层
@@ -22,6 +22,7 @@ local deadend = require("src.deadend")     -- M26：封闭残局的死局证明
 local dev    = require("src.dev")          -- M13：只在 ctx.dev 为真时用到
 local game   = require("src.game")
 local hint   = require("src.hint")
+local holdrepeat = require("src.holdrepeat") -- M30：按住 Z/U/Y 的连发曲线（和 M25 复盘同款）
 local layout  = require("src.layout")
 local persist = require("src.persist")
 local render  = require("src.render")
@@ -35,8 +36,8 @@ local WIN_DELAY = 0.8
 
 -- ===== 后台死局搜索（M27）=====
 -- 有的残局要搜 10 万个状态才穷尽（一次跑完 5 秒，界面会冻住）。
--- 所以拆到 update 里每帧喂一小片：200 个状态 ≈ 11ms，只在 stall/stuck 的残局才有。
--- 预算给到 25 万 —— 后台跑，大一点也只是多花几秒；超了就照旧 unknown。
+-- 所以拆到 update 里每帧喂一小片：200 个状态 ≈ 11ms，只在 stock 空且没有
+-- 立刻翻牌/收组走法的残局才有。预算给到 25 万 —— 后台跑，超了就照旧 unknown。
 local DEADEND_STEP        = 200
 local DEADEND_ASYNC_BUDGET = 250000
 
@@ -63,15 +64,17 @@ function M.new(ctx)
     g         = nil,
     press     = nil,        -- { col = n } 鼠标按下时在哪一列（支持拖拽落点）
     drag      = nil,        -- M8：正在拖的那一段（见 mousepressed）
+    hold      = nil,        -- M30：按住 Z/U（dir=-1）或 Y（dir=1）连发撤销/重做
     anim      = anim.queue(),
     showDebug = false,
     winTimer  = 0,
 
     hint      = nil,        -- M9 button 模式：{ kind = "move"|"stock"|"undo", move, t }
     hintKind  = "moves",    -- M9 auto 模式：当前三档状态 moves / deal / stuck
-    deadKind  = nil,        -- M26：stall/stuck 时 deadend 的结论，只有 "dead" 或 nil
+    deadKind  = nil,        -- M26/M29：只有 deadend 证明后才为 "dead"，其余 nil
     deadTask  = nil,        -- M27：正在后台推进的 deadend 搜索任务
     deadTaskGame = nil,     -- 这份任务属于哪个 g（换牌桌就作废）
+    deadExhausted = nil,    -- M28/M29：这块牌桌已搜到结论但不是 dead（unknown/win）
     hintDirty = true,       -- 牌桌变过 → 等动画播完就重算一次
     clock     = 0,          -- 累计时间，给提示条的描边呼吸用
 
@@ -157,6 +160,7 @@ function M.new(ctx)
     self.anim      = anim.queue()     -- 换局时把上一局的动画全部丢掉
     self.press     = nil
     self.drag      = nil
+    self.hold      = nil              -- M30：上一屏的按住状态不能带进这一局
     self.pendingLeave = false         -- ⚠ M15：上一局挂起的 Esc 绝不能漏到这一局
     self.winTimer  = 0
     self.hint      = nil
@@ -218,22 +222,49 @@ function M.new(ctx)
     self.hintIndex     = 0
     self.hintListGame  = nil
     self.hintListDirty = true
-    self.hintListDead  = nil           -- M26：死局结论跟着列表一起作废
     -- M27：后台死局搜索也跟着牌桌一起作废（牌都不同了，旧结论不算数）
     self.deadKind      = nil
     self.deadTask      = nil
     self.deadTaskGame  = nil
+    self.deadExhausted = nil           -- M28/M29：这块牌桌已搜到过结论（别重来一次）
   end
 
   -- M27：确保有一个"这局是不是死局"的后台搜索在跑（只建一次）。
   -- 牌桌变了由 invalidateHintList 作废；前提不满足（stock 非空）时 newTask 返回 nil。
+  -- M28/M29：同一块牌桌搜过（unknown 或 win）或已证明 dead 就不再重开。
   function s:ensureDeadTask()
     if self.deadKind == "dead" then return end
+    if self.deadExhausted then return end
     if self.deadTask and self.deadTaskGame == self.g then return end
     local t = deadend.newTask(self.g, { budget = DEADEND_ASYNC_BUDGET })
     if t then
       self.deadTask, self.deadTaskGame = t, self.g
     end
+  end
+
+  -- M30：撤销（dir=-1）/ 重做（dir=1）一步；单按与按住连发共用。
+  -- allowNoop=true（第一次按键）时即使栈空也照旧调 game.undo/redo ——
+  -- 它会写入 "nothing to undo" 的提示（保持老行为）；连发时传 false，
+  -- 到头直接返回 false，不让 hold 每帧重复调用/刷消息。
+  -- 返回是否真的动了一步。
+  function s:historyStep(dir, allowNoop)
+    local g = self.g
+    if not g then return false end
+
+    local can
+    if dir < 0 then can = game.canUndo(g) else can = game.canRedo(g) end
+    if not can and not allowNoop then return false end
+
+    local msg
+    if dir < 0 then msg = game.undo(g) else msg = game.redo(g) end
+    self.drag = nil
+    self.hint = nil
+    self.hintDirty = true
+    self:invalidateHintList()
+    if msg and msg ~= "" then
+      print((dir < 0 and "[undo] " or "[redo] ") .. msg)
+    end
+    return can
   end
 
   -- 一步操作之后调用：只有 moves 真的动了才作废。
@@ -303,21 +334,18 @@ function M.new(ctx)
 
     local status = hint.status(g, list)   -- 传表，避免重复扫描
 
-    -- M26/M27：stall / stuck 时看后台死局搜索的结果；还没算完就按"未知"处理，
-    -- 让它继续在 update 里推进（这里不再同步跑 —— 大残局要好几秒，界面会冻住）。
-    local dead = false
-    if status == "stall" or status == "stuck" then
-      dead = (self.deadKind == "dead")
-      if not dead then self:ensureDeadTask() end
+    -- M26/M27/M29：只有 deadend 证明后 dead 才为真；没证明就不说死局。
+    local dead = (self.deadKind == "dead")
+    -- 仅当 stock 空、且没有一手能立刻翻牌/收组时，起后台死局搜索。
+    -- 搜出 dead 才显示结论；unknown / win 都只是保持安静（不再把 stall 当判决）。
+    if #g.stock == 0 and not dead and not hint.hasProgress(g, list) then
+      self:ensureDeadTask()
     end
 
-    -- 只剩「原路返回」的那一手不算答案 —— 照它走，下一手又只能走回来，
-    -- 就成了 A→B→A 的无限循环。所以它和"没有候选"一样落到 stock / undo 两个分支里。
-    -- M27：status 是 stall 时也一律走 stock/undo 分支（先是弱一点的 stall 文案，
-    -- 后台搜完证明 dead 再把 hint.dead 点亮）—— 不再让人看一堆翻不了牌的候选。
-    if total > 0 and status == "moves" then
+    -- M29：有候选就照常循环候选（quiet move 也可能是对的）；只有
+    -- 没候选 / 只剩原路返回 / 已证明死局时，才落到 stock / undo 分支。
+    if total > 0 and status == "moves" and not dead then
       -- ⚠ 必须先判 total > 0 再取模：0 % 0 在 Lua 里是运行时错误。
-      --   列表为空时走下面的 stock / undo 分支。
       local i = self.hintIndex % total + 1
       self.hintIndex = i
       local m = list[i]
@@ -328,10 +356,7 @@ function M.new(ctx)
       self.hint = { kind = "stock", t = 0, index = 0, total = 0 }
       print("[hint] no card moves - deal a round from the stock")
     else
-      self.hint = { kind = "undo", t = 0, index = 0, total = 0 }
-      -- M26：封闭残局能【证明】赢不了时把话说死；否则保留原来的弱措辞
-      self.hint.dead  = dead
-      self.hint.stall = (status == "stall")
+      self.hint = { kind = "undo", t = 0, index = 0, total = 0, dead = dead }
       print(dead
         and "[hint] this deal cannot be won (closed endgame searched)"
         or  "[hint] no moves and no deals - undo is the way out")
@@ -368,30 +393,27 @@ function M.new(ctx)
       if self.hintKind == "deal" then
         return { kind = "deal", text = string.format(text.notice_deal, game.dealsLeft(g)) }
       elseif self.deadKind == "dead" then
-        -- M26：封闭残局搜完确认赢不了 —— 这才是能说"死局"的场合
+        -- M26/M29：封闭残局搜完确认赢不了 —— 唯一能说"死局"的场合
         return { kind = "dead", text = text.notice_dead, clock = self.clock }
-      elseif self.deadTask then
-        -- M27：还在后台搜 —— 先告诉玩家在做什么，别让人干等
-        return { kind = "stall", text = text.notice_checking, clock = self.clock }
-      elseif self.hintKind == "stall" then
-        -- stall：还能走，但一手都翻不了新牌 —— 也就是不会再有任何新信息进来。
-        return { kind = "stall", text = text.notice_stall, clock = self.clock }
+      elseif self.hintKind == "stuck" and self.deadTask then
+        -- 一点走法都没有、后台还在搜：这里可以安静地说一句在查（中性灰，不是警告）
+        return { kind = "info", text = text.notice_checking, clock = self.clock }
       elseif self.hintKind == "stuck" then
+        -- 没有合法走法也不能补牌：事实陈述（不是死局断言）
         return { kind = "stuck", text = text.notice_stuck, clock = self.clock }
       end
+      -- M29：有候选、只是没有立刻翻牌/收组的走法时 **什么都不说** ——
+      -- 以前那档 stall 文案会被读成"没救了"，但 quiet move 可能是通往胜利的一步。
       return nil
     end
 
     -- button 模式平时什么都不弹；只有"问了一句、答案是撤销"时才短暂说那句话
     if self.hint and self.hint.kind == "undo" then
-      if self.hint.dead then
+      if self.hint.dead or self.deadKind == "dead" then
         return { kind = "dead", text = text.notice_dead }
       end
       if self.deadTask then
-        return { kind = "stall", text = text.notice_checking }
-      end
-      if self.hint.stall then
-        return { kind = "stall", text = text.notice_stall }
+        return { kind = "info", text = text.notice_checking }
       end
       return { kind = "stuck", text = text.notice_stuck }
     end
@@ -414,6 +436,29 @@ function M.new(ctx)
       end
     end
 
+    -- M30：按住 Z/U（撤销）或 Y（重做）连发。和 M25 复盘翻页共用
+    -- holdrepeat 的指数曲线（delay / 封顶 / 单帧上限都在那个模块里）。
+    -- 必须排在搬 g.events 之前：连发时每一步 game.undo/redo 产生的 reset
+    -- 事件在同一帧就清掉动画队列，不会让旧动画多播一帧。
+    if self.hold then
+      local h    = self.hold
+      local kd   = self.ctx and self.ctx.keyDown
+      local down = false
+      if kd then
+        if h.dir < 0 then down = kd("z") or kd("u")
+        else               down = kd("y") end
+      end
+
+      local changed = false
+      self.hold = holdrepeat.advance(h, dt, down, function()
+        if game.isWon(self.g) then return false end
+        local did = self:historyStep(h.dir, false)
+        if did then changed = true end
+        return did
+      end)
+      if changed then self:autosave() end
+    end
+
     -- 把 game 层刚产生的事件搬进动画队列（M8）。
     -- game 只管"记下发生了什么"，什么时候演、演多久全在这里决定。
     if self.g.events then
@@ -429,15 +474,19 @@ function M.new(ctx)
     -- 就弹出"无路可走"，看起来像游戏提前宣布你输了。
     if self:mode() == "auto" and self.hintDirty
        and not anim.busy(self.anim) and not game.isWon(self.g) then
-      self.hintKind  = hint.status(self.g)
+      local list = hint.findMoves(self.g)
+      self.hintKind  = hint.status(self.g, list)
       self.hintDirty = false
 
-      if self.hintKind ~= "stall" and self.hintKind ~= "stuck" then
+      -- M29：只有 stock 空、且没有立刻翻牌/收组的走法，才需要去证明死局。
+      -- 有进展走法或还能补牌时清掉旧搜索；证明不了 / 反而搜到能赢也不改变显示。
+      local needProof = (#self.g.stock == 0) and not hint.hasProgress(self.g, list)
+      if not needProof then
         self.deadKind = nil
         self.deadTask = nil
       elseif self.deadKind ~= "dead" then
         -- M27：不再同步 deadend.check（大残局要好几秒），起一个后台任务慢慢搜。
-        -- 只有证明 dead 才记，超预算 / stock 没空 → 保持 nil，绝不谎报死局。
+        -- 只有证明 dead 才记，超预算 / 搜到能赢 → 保持 nil，绝不谎报死局。
         self:ensureDeadTask()
       end
     end
@@ -452,10 +501,18 @@ function M.new(ctx)
           self.deadTask = nil
           if r == "dead" then
             self.deadKind = "dead"
-            -- button 模式：玩家可能刚按过 H（hint 还亮着），立刻把提示条升级成 dead
-            if self.hint and self.hint.kind == "undo" then
-              self.hint.dead = true
+            -- 玩家刚按过 H（不管高亮的是候选还是撤销）：结论出来了就立刻覆盖提示条
+            if self.hint then
+              if self.hint.kind == "undo" then
+                self.hint.dead = true
+              elseif self.hint.kind == "move" then
+                self.hint = { kind = "undo", t = 0, index = 0, total = 0, dead = true }
+              end
             end
+          else
+            -- "unknown"（预算用尽）或 "win"（搜到能赢的线）：都不是死局。
+            -- 记下"这块牌桌已查过"，别让下一次按 H 再从头搜一遍。
+            self.deadExhausted = true
           end
         end
       end
@@ -638,11 +695,13 @@ function M.new(ctx)
     if not self.g then return end
     self.drag  = nil        -- 手里还拿着牌时不要带着它进对话框
     self.press = nil
+    self.hold  = nil        -- M30：别让连发撤销带进离开面板
     self.ctx.sm:set("leave", { game = self.g })
   end
 
   -- 离开时兜一次：极端情况下 update 还没来得及跑就切走了
   function s:leave()
+    self.hold = nil
     self:recordWin()          -- 幂等，重复调用没有副作用
   end
 
@@ -689,6 +748,7 @@ function M.new(ctx)
   function s:mousepressed(x, y, button)
     local g = self.g
     if not g then return end
+    self.hold = nil                 -- M30：动鼠标就结束按住撤销/重做
 
     if button == 2 then                       -- 右键 = 取消选择
       if g.selected then
@@ -795,6 +855,9 @@ function M.new(ctx)
     local g = self.g
     if not g then return end
 
+    -- M30：任何新按键先结束上一段按住连发；下面的 Z/U、Y 分支会重新开始计时。
+    self.hold = nil
+
     -- ===== DEV（M13）：必须排在 anim.busy / isWon 两道闸【之前】 =====
     -- 开局发牌动画约 1.15 秒、收组动画期间 anim.busy 也都是 true，
     -- 而"刚进游戏"和"刚收完最后一组"正是最想立刻看结算屏的两个时机。
@@ -870,21 +933,19 @@ function M.new(ctx)
     elseif key == "z" or key == "u" then
       -- Ctrl+Z 也会走到这里：main.lua 只转发 key，不转发修饰键。
       -- 这里也不吃修饰键的状态 —— 游戏里没有文本输入，单独的 z 不会和别的东西冲突。
-      local msg = game.undo(g)
-      self.drag = nil
-      self.hint = nil
-      self.hintDirty = true
-      self:invalidateHintList()
-      if msg and msg ~= "" then print("[undo] " .. msg) end
+      -- M30：按下的这一下立刻撤，并记一个 hold —— update 里看是否还按着，按久了连发。
+      self:historyStep(-1, true)
+      local h = holdrepeat.newHold()
+      h.dir = -1
+      self.hold = h
       self:autosave()                 -- 撤销也是一步：退出后接着的应该是撤完的样子
     elseif key == "y" then
       -- 重做（M23）：Ctrl+Y 同样走到这里，和 Z / Ctrl+Z 完全对称。
-      local msg = game.redo(g)
-      self.drag = nil
-      self.hint = nil
-      self.hintDirty = true
-      self:invalidateHintList()
-      if msg and msg ~= "" then print("[redo] " .. msg) end
+      -- M30：按住不放同样会越重做越快（和撤销共用同一条曲线）。
+      self:historyStep(1, true)
+      local h = holdrepeat.newHold()
+      h.dir = 1
+      self.hold = h
       self:autosave()                 -- 重做改了牌桌：落盘
     elseif key == "v" then
       -- 复盘（M23）：把这一局交给 review 屏，当前牌局原样留着，回来接着打。

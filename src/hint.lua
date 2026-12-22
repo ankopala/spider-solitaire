@@ -23,6 +23,55 @@ local rules = require("src.rules")
 
 local M = {}
 
+-- 这一手挪过去之后，目标列的列尾会不会【正好凑成一组】（同花 K..A、全部翻开）？
+-- 会的话 game.tryMove 随后会自动收组（game.collectCompleteSets）—— 那也是真进展，
+-- 而且收走 13 张后露出的新顶若是背面还会翻开（M28）。
+-- （源列搬走一段后露出列尾也可能凑成组：见下面的 wouldCollectSource。）
+local function wouldCollect(src, idx, dst)
+  local count = #src - idx + 1
+  local m     = #dst
+  local n     = m + count
+  if n < 13 then return false end
+
+  local start = n - 12
+  local function at(j)
+    if j <= m then return dst[j] end
+    return src[idx + (j - m - 1)]
+  end
+
+  local first = at(start)
+  if not first.faceUp or first.rank ~= 13 then return false end
+
+  local suit = first.suit
+  for j = start, n do
+    local c = at(j)
+    if not c.faceUp or c.suit ~= suit or c.rank ~= 13 - (j - start) then
+      return false
+    end
+  end
+  return true
+end
+
+-- 源列搬走一段后，露出的列尾本身会不会凑成一组？
+-- game.collectCompleteSets 是扫所有列的，不只目标列。新顶若是背面会先被翻开，
+-- 所以只有 idx-1 那张允许是背面；其余 12 张必须已经正面。
+local function wouldCollectSource(src, idx)
+  local n = idx - 1
+  if n < 13 then return false end
+
+  local start = n - 12
+  local first = src[start]
+  if not first.faceUp or first.rank ~= 13 then return false end
+
+  local suit = first.suit
+  for j = start, n do
+    local c = src[j]
+    if c.suit ~= suit or c.rank ~= 13 - (j - start) then return false end
+    if j < n and not c.faceUp then return false end
+  end
+  return true
+end
+
 -- ===== 候选打分 =====
 --
 -- 分数只用来【排序】，不参与"有没有路"的判定 —— 这一点很重要：
@@ -39,6 +88,11 @@ local function scoreOf(g, move)
 
   -- ① 搬走之后，原列的新顶牌是背面 → 会翻开一张新牌（真进展）
   if move.index > 1 and not src[move.index - 1].faceUp then
+    s = s + 100
+  end
+
+  -- ①b 这一手会让目标列凑成一组 → 自动收组（M28：这也是进展，不是原地踏步）
+  if move.collects then
     s = s + 100
   end
 
@@ -120,6 +174,9 @@ local function scan(g, collect)
                 -- 这一手会不会翻开一张背面牌。蜘蛛纸牌里这是【唯一】产出新信息的动作，
                 -- 所以它同时决定了 hint 的排序，以及"是不是只剩无意义的挪动"。
                 flips = (i > 1 and not src[i - 1].faceUp) or false,
+                -- M28/M29：凑成一组也产出新信息（收组会翻开下面露出的牌）。
+                -- 目标列和源列都可能凑成一组（规则收组扫所有列）。
+                collects = wouldCollect(src, i, dst) or wouldCollectSource(src, i),
               }
               local s = scoreOf(g, move)
 
@@ -176,50 +233,45 @@ function M.findMoves(g)
   return scan(g, true)
 end
 
--- 四档状态，返回 status, move（move 只有 "moves" / "stall" 时非 nil）：
---   "moves"  还有牌可动，而且其中有能翻开新牌的
---   "stall"  还有牌可动，但没有一手能翻开新牌，也补不了牌
---            —— 这才是玩家说的"提示让我 A→B 再 B→A"的真正处境：
---               牌没死，只是在正面牌之间来回挪，永远翻不出新东西。
---            M26：**唯一能走的还是上一步的逆操作**（move.reverse）也算 stall ——
---               那一步走下去，下一手又只能走回来，等于原地转圈。
---               措辞上刻意说"翻不出新牌"而不是"死局"：这需要搜索才能断言，
---               静态判定说不准（挪几步之后某列可能就露出背面牌了）。
---               真要断言"赢不了"，交给 src/deadend.lua 的封闭残局搜索。
---   "deal"   没牌可动（或只能原路返回），但可以补牌 —— 补牌是合法动作
---   "stuck"  既没牌可动，也补不了牌
+-- 三档状态，返回 status, move（move 只有 "moves" 时非 nil）：
+--   "moves"  还有可走的候选（上一步的逆操作不算 —— 走了等于没走）
+--   "deal"   没有候选，但可以补牌
+--   "stuck"  既没候选，也补不了牌
+--
+-- M29：**去掉了 "stall" 档**。它原来的定义是"有牌可动，但一手都不能翻牌/收组"，
+-- 那只是 1-ply 的静态判断：不能证明死局，也不该被当成"没救了"来显示。
+-- 真实的残局里，quiet move 可以把牌凑到一起、几步后收组或翻牌
+-- （用户 seed=3238322181 第 37 步那个残局，优化后的 deadend 搜出了 win）。
+-- 所以候选照常给出、照常高亮；"这局赢不了"只在 deadend 真正证明后由 playing 显示。
+--
+-- hasProgress 单独回答"有没有一手能立刻翻牌或收组"，只用来决定
+-- 要不要在后台起死局证明任务，不参与提示文案。
+function M.hasProgress(g, list)
+  local l = list
+  if not l then l = M.findMoves(g) end
+  for i = 1, #l do
+    local m = l[i]
+    if not m.reverse and (m.flips or m.collects) then return true end
+  end
+  return false
+end
+
 -- list 可选：由 M.findMoves(g) 得到、且必须来自同一个 g。
 -- 传了就不重复扫描（requestHint 已经拿到整张表了）。
 --
--- ⚠ 不能写成 `local move = list and list[1] or M.findMove(g)`：
---   空表时 list[1] 是 nil，会静默回退成再扫一遍。
---   那不只是白扫一次 —— 如果两次扫描之间 g 被动过，两个答案会不一致。
+-- reverse 拿了 -500，必定排在尾部；它不算"可走的候选"（走了等于没走）。
+-- ⚠ 必须先判 total > 0 再取 l[1].reverse / 取模：空表会拿 nil。
 function M.status(g, list)
-  local move
-  if list then
-    move = list[1]
-  else
-    move = M.findMove(g)
+  local l = list
+  if not l then l = M.findMoves(g) end
+
+  local total = #l
+  while total > 0 and l[total].reverse do
+    total = total - 1
   end
 
-  if move then
-    -- 只剩原路返回（move.reverse 是最高分，说明连它都被 -500 压过之后仍是第一）：
-    -- 这手走了等于没走。能补牌就补牌，不能补就是 stall。
-    if move.reverse then
-      if game.canDealFromStock(g) then return "deal", nil end
-      return "stall", move
-    end
-
-    if move.flips then return "moves", move end
-
-    -- 不能翻牌，但还能补牌 → 补牌本身会翻开 10 张新牌，别急着吓人
-    if game.canDealFromStock(g) then return "moves", move end
-
-    return "stall", move
-  end
-
+  if total > 0 then return "moves", l[1] end
   if game.canDealFromStock(g) then return "deal", nil end
-
   return "stuck", nil
 end
 

@@ -7,19 +7,26 @@
 --     · 输出 "dead" 之外的任何东西 —— 都**不代表**这局有解，只代表没证明。
 --
 -- 【为什么是"stock 空"而不是"全部翻开"】
---   M26 第一版要求 stock 空 + 每张牌都 faceUp，太严了：实测里最常见的是
---   「stock 已经空了，但有些背面牌被压得再也翻不开」——那同样是死局，
---   而且玩家一眼就看得出，只是它们不满足"全部翻开"。
---
 --   真正的封闭条件只有一条：**stock 空**。
 --     · 不会再补牌进来（牌的集合固定）；
 --     · 翻牌是单调的（背面只会变正面，不会变回去）；
 --     · 收组只会让牌变少。
 --   所以从任一局面出发可达的状态有限，穷尽它就是证明 —— 不管有没有背面牌。
+--   有背面牌只是"翻牌单调"而不是死局；那些牌永远翻不开时，穷尽同样会得出 dead。
 --
--- 【规范化】
---   列的顺序不影响可解性（10 列的排列 10! 种等价），所以 key 把 10 列排序后拼接。
---   编码里带着 faceUp 位，所以"同一张牌翻没翻开"是两个不同状态。
+-- 【规范化 / 判重】
+--   列的顺序不影响可解性（10 列的排列 10! 种等价）→ 状态按"列的多重集"处理：
+--   列哈希用滚动多项式（同列内顺序敏感），整桌哈希 = 各列哈希之和 mod 2^40
+--   —— 加法交换律天然把列顺序折叠掉，不用排序字符串。
+--   用两个不同基的 40-bit 哈希拼成 10 字节 key（碰撞概率对几十万状态约 1e-13）。
+--
+-- 【搜索（M29 优化）】
+--   · 迭代 DFS 显式栈（不是 BFS 队列）：证明 dead 仍要穷尽全部可达状态，
+--     但内存只留未展开的栈 + 已见 key，不用把上百万状态整桌留在队列里；
+--     找到能赢的线也能早停。
+--   · 只复制被改动的那两列；其它列沿用引用。
+--   · 跳过整列搬到空列（规范化后同一状态）与内容完全相同的源列 / 目标列。
+--   · 每帧 step(n) 可暂停（M27 起界面后台分帧跑）。
 --
 -- 【它不做什么】
 --   · 不证明"有解"（"win" 只说明搜到了一条路；没搜到就回 unknown，不是没解）；
@@ -32,9 +39,8 @@ local const = require("const")
 local M = {}
 
 M.BUDGET = 12000         -- 默认最多展开多少个状态（超了返回 unknown）
--- 实测：某个 15 候选的残局要 ~6000 个状态才穷尽（4000 不够，8000 够）。
--- 配合 M26 的"按列共享 + 列字符串缓存"，12000 状态在 LuaJIT 下约 0.4 秒 ——
--- 只在 stall/stuck 且牌桌变过时算一次，不是每帧。
+-- 12k 状态：优化后 Lua 5.5 约 0.4 秒、LuaJIT 约 0.3 秒。
+-- 只在"stock 空且没有立刻有进展的走法"时由 playing 起一个后台任务分帧跑（默认预算 250k）。
 
 -- 编码：suit(1..4) * 32 + rank(1..13) * 2 + faceUp(0/1)  →  34..155
 local SUIT_ID    = { spades = 1, hearts = 2, diamonds = 3, clubs = 4 }
@@ -44,12 +50,13 @@ local function enc(c)
   return (SUIT_ID[c.suit] or 1) * 32 + c.rank * 2 + (c.faceUp and 1 or 0)
 end
 
-local function suitOf(v) return math.floor(v / 32) end
-local function rankOf(v) return math.floor(v / 2) % 16 end
-local function isUp(v)   return v % 2 == 1 end
-
--- 把一张牌翻到正面（编码 +1；背面是偶数、正面是奇数）
-local function turnUp(v) return v + 1 end
+-- 解码表：比反复 floor/mod 快
+local RANK, SUIT, ISUP = {}, {}, {}
+for code = 0, 159 do
+  RANK[code] = math.floor(code / 2) % 16
+  SUIT[code] = math.floor(code / 32)
+  ISUP[code] = (code % 2 == 1)
+end
 
 -- ===== 前提 =====
 
@@ -60,123 +67,64 @@ function M.closed(g)
   return #(g.stock or {}) == 0
 end
 
+-- ===== 哈希（列顺序无关的规范化 key）=====
+--
+-- 单列：h = (((v1)*B + v2)*B + v3)... mod 2^40。
+--   P=2^40、B<2^12 时 h*B < 2^52，所有中间整数在 double 里都精确（Lua 5.1 没有整数类型）。
+-- 整桌：H = Σ 列哈希 mod P —— 加法交换，列怎么排都一样（列序无关）。
+-- ⚠ 不能把"每张牌按位置加权后求和"当哈希：那样把同一张牌追加到不同列，
+--   总和的增量相同，会把两个不同的牌桌误判成同一个状态（曾踩过的坑）。
+local P  = 1099511627776            -- 2^40
+local B1 = 4093
+local B2 = 4051
+
+local function colHash(col)
+  local a, b = 0, 0
+  for k = 1, #col do
+    local v = col[k]
+    a = (a * B1 + v) % P
+    b = (b * B2 + v) % P
+  end
+  return a, b
+end
+
+local function packKey(a, b)
+  local a1 = a % 256; a = math.floor(a / 256)
+  local a2 = a % 256; a = math.floor(a / 256)
+  local a3 = a % 256; a = math.floor(a / 256)
+  local a4 = a % 256; a = math.floor(a / 256)
+  local b1 = b % 256; b = math.floor(b / 256)
+  local b2 = b % 256; b = math.floor(b / 256)
+  local b3 = b % 256; b = math.floor(b / 256)
+  local b4 = b % 256; b = math.floor(b / 256)
+  return string.char(a1, a2, a3, a4, a,
+                     b1, b2, b3, b4, b)
+end
+
 -- ===== 编码世界里的规则 =====
 
--- 从 idx 到列尾是否可整组搬：全部正面、同花、连续降序
-local function canPickUp(col, idx)
-  if not isUp(col[idx]) then return false end
-  for i = idx, #col - 1 do
-    local a, b = col[i], col[i + 1]
-    if not isUp(b) then return false end
-    if suitOf(a) ~= suitOf(b) then return false end
-    if rankOf(a) ~= rankOf(b) + 1 then return false end
-  end
-  return true
-end
-
--- 落点：空列随便放；非空列要顶牌正面且点数大 1（不限花色）
-local function canDrop(dst, movingRank)
-  if #dst == 0 then return true end
-  local top = dst[#dst]
-  return isUp(top) and rankOf(top) == movingRank + 1
-end
-
--- 列尾 13 张是不是同花 K..A 且全部正面（是就返回花色 id）
+-- 列尾 13 张是不是同花 K..A 且全部正面
 local function completeSet(col)
   local n = #col
-  if n < 13 then return nil end
-
-  local start = n - 12
-  local first = col[start]
-  if not isUp(first) or rankOf(first) ~= 13 then return nil end
-
-  local suit = suitOf(first)
-  for i = start, n do
-    local v = col[i]
-    if not isUp(v) then return nil end
-    if suitOf(v) ~= suit then return nil end
-    if rankOf(v) ~= 13 - (i - start) then return nil end
-  end
-  return suit
-end
-
--- ===== 状态 =====
---
--- 性能注意（M26 第二版实测：15 个候选的残局 4000 状态就要 0.5 秒）：
---   · 列数组和它的字符串编码【按列共享】，一手只复制被改动的两列；
---   · 每列只在变化时重算一次字符串（colStr），规范化 key 只做 10 个字符串的排序。
---   每次搜索都深拷贝 10 列 + 重新编码所有牌（91 张）是之前的主要开销。
-
-local function colStr(col)
-  local buf = {}
-  for k = 1, #col do buf[k] = string.char(col[k]) end
-  return table.concat(buf)
-end
-
--- 列顺序无关 → 排序后拼接就是规范化 key
-local function keyOf(keys)
-  local parts = {}
-  for i = 1, const.COLS do parts[i] = keys[i] end
-  table.sort(parts)
-  return table.concat(parts, "\0")
-end
-
--- 搬一段牌，然后依次执行规则里的自动动作：
---   ① 翻开源列露出来的新顶（若是背面）
---   ② 目标列凑成 K..A 就收组（可连锁）
---   ③ 收组后露出的新顶若是背面也翻开
--- 返回新牌桌（未改动的列沿用原引用）、新列 key、这一手收了几组。
-local function applyMove(cols, keys, from, idx, to)
-  local nc = {}
-  for i = 1, const.COLS do nc[i] = cols[i] end
-
-  -- 只复制被改动的两列
-  local src = {}
-  local osrc = cols[from]
-  for k = 1, #osrc do src[k] = osrc[k] end
-
-  local dst = {}
-  local odst = cols[to]
-  for k = 1, #odst do dst[k] = odst[k] end
-
-  local count  = #src - idx + 1
-  local moving = {}
-  for k = 0, count - 1 do moving[k + 1] = src[idx + k] end
-  for _ = 1, count do src[#src] = nil end
-  for k = 1, count do dst[#dst + 1] = moving[k] end
-
-  -- ① 源列新顶翻牌
-  if #src > 0 and not isUp(src[#src]) then
-    src[#src] = turnUp(src[#src])
-  end
-
-  -- ② 目标列收组（源列变短不会凑出新的 13 张组）
-  local got = 0
-  while completeSet(dst) do
-    for _ = 1, 13 do dst[#dst] = nil end
-    got = got + 1
-    -- ③ 收走之后露出的新顶翻牌
-    if #dst > 0 and not isUp(dst[#dst]) then
-      dst[#dst] = turnUp(dst[#dst])
+  if n < 13 then return false end
+  local k = n - 12
+  local v = col[k]
+  if not ISUP[v] or RANK[v] ~= 13 then return false end
+  local suit = SUIT[v]
+  for j = k + 1, n do
+    local w = col[j]
+    if not ISUP[w] or SUIT[w] ~= suit or RANK[w] ~= 13 - (j - k) then
+      return false
     end
   end
-
-  nc[from] = src
-  nc[to]   = dst
-
-  local nk = {}
-  for i = 1, const.COLS do nk[i] = keys[i] end
-  nk[from] = colStr(src)
-  nk[to]   = colStr(dst)
-
-  return nc, nk, got
+  return true
 end
 
 -- ===== 搜索 =====
 --
 -- 【为什么要拆成可暂停的 task（M27）】
---   有的残局要搜 10 万个状态才穷尽 —— 一次跑完要 5 秒，界面会冻住。
---   所以 BFS 拆成 Task：界面在 update 里每帧喂 `step(n)` 一点，永远不卡帧。
+--   有的残局要搜几万到上百万个状态才穷尽 —— 一次跑完会冻住界面。
+--   所以搜索拆成 Task：界面在 update 里每帧喂 `step(n)` 一点，永远不卡帧。
 --   `M.check` 保留为"一次跑完"的便捷入口（测试与脚本用）。
 
 local Task = {}
@@ -193,28 +141,29 @@ function M.newTask(g, opts)
   for _, s in ipairs(SUIT_BY_ID) do
     startSets = startSets + (g.foundations[s] or 0)
   end
+  if startSets >= const.FOUND_COUNT then
+    return setmetatable({ result = "win" }, Task)
+  end
 
-  local start, startKeys = {}, {}
+  local cols = {}
+  local h1, h2 = 0, 0
   for i = 1, const.COLS do
     local col = {}
     for k, c in ipairs(g.tableau[i]) do col[k] = enc(c) end
-    start[i]     = col
-    startKeys[i] = colStr(col)
+    cols[i] = col
+    local a, b = colHash(col)
+    h1 = (h1 + a) % P
+    h2 = (h2 + b) % P
   end
 
-  local t = setmetatable({
+  local key = packKey(h1, h2)
+  return setmetatable({
     budget = budget,
-    queue  = { { cols = start, keys = startKeys, sets = startSets } },
-    head   = 1,
-    seen   = { [keyOf(startKeys)] = true },
+    stack  = { { cols = cols, h1 = h1, h2 = h2, sets = startSets } },
+    seen   = { [key] = true },
     done   = 0,
     result = nil,
   }, Task)
-
-  if startSets >= const.FOUND_COUNT then
-    t.result = "win"
-  end
-  return t
 end
 
 -- 推进最多 maxStates 个状态。
@@ -224,54 +173,159 @@ function Task:step(maxStates)
   if self.result then return self.result end
 
   local n = 0
-  local queue, seen = self.queue, self.seen
+  local stack, seen = self.stack, self.seen
+  local budget = self.budget
 
-  while self.head <= #queue do
+  while #stack > 0 do
     if n >= maxStates then return nil end
 
-    local st = queue[self.head]
-    self.head = self.head + 1
+    local st = stack[#stack]
+    stack[#stack] = nil
     self.done = self.done + 1
     n = n + 1
 
-    if self.done > self.budget then
+    if self.done > budget then
       self.result = "unknown"
       return self.result
     end
 
-    local cols, keys, sets = st.cols, st.keys, st.sets
+    local cols = st.cols
+    local ch1, ch2, clen = {}, {}, {}
+    for c = 1, const.COLS do
+      local col = cols[c]
+      local a, b = colHash(col)
+      ch1[c], ch2[c], clen[c] = a, b, #col
+    end
+    local sets = st.sets
+    local h1, h2 = st.h1, st.h2
 
     for c = 1, const.COLS do
-      local src = cols[c]
-      local len = #src
+      local slen = clen[c]
+      if slen > 0 then
+        -- 内容完全相同的源列是等价的（只有列顺序不同）→ 只从第一个出发
+        local dup = false
+        for p = 1, c - 1 do
+          if clen[p] == slen and ch1[p] == ch1[c] and ch2[p] == ch2[c] then
+            dup = true
+            break
+          end
+        end
 
-      for idx = 1, len do
-        if canPickUp(src, idx) then
-          local r = rankOf(src[idx])
+        if not dup then
+          local src = cols[c]
 
-          for d = 1, const.COLS do
-            if d ~= c then
-              local dst = cols[d]
-              local legal
-              if #dst == 0 then
-                legal = (idx > 1)         -- 整列搬到空列：规范化后是同一个状态
-              else
-                legal = canDrop(dst, r)
-              end
+          -- 可整组搬的起点：从顶往下扫，suffix 必须全部正面、同花、连续降序
+          local picks, pn = {}, 0
+          local ok = true
+          local prevSuit, prevRank
+          for k = slen, 1, -1 do
+            local v = src[k]
+            if not ISUP[v] then ok = false end
+            if ok and k < slen then
+              if SUIT[v] ~= prevSuit or RANK[v] ~= prevRank + 1 then ok = false end
+            end
+            if ok then
+              pn = pn + 1
+              picks[pn] = k
+            end
+            prevSuit, prevRank = SUIT[v], RANK[v]
+          end
 
-              if legal then
-                local nc, nk, got = applyMove(cols, keys, c, idx, d)
-                local ns = sets + got
+          for pi = 1, pn do
+            local idx = picks[pi]
+            local r = RANK[src[idx]]
 
-                if ns >= const.FOUND_COUNT then
-                  self.result = "win"
-                  return self.result
+            -- 内容完全相同的目标列也只试第一个（包括多个空列）
+            local triedH1, triedH2, triedLen = {}, {}, {}
+            local tried = 0
+
+            for d = 1, const.COLS do
+              if d ~= c then
+                local dlen = clen[d]
+                local isDup = false
+                for q = 1, tried do
+                  if triedLen[q] == dlen and triedH1[q] == ch1[d] and triedH2[q] == ch2[d] then
+                    isDup = true
+                    break
+                  end
                 end
 
-                local key = keyOf(nk)
-                if not seen[key] then
-                  seen[key] = true
-                  queue[#queue + 1] = { cols = nc, keys = nk, sets = ns }
+                if not isDup then
+                  tried = tried + 1
+                  triedLen[tried], triedH1[tried], triedH2[tried] = dlen, ch1[d], ch2[d]
+
+                  local dst = cols[d]
+                  local legal
+                  if dlen == 0 then
+                    legal = (idx > 1)       -- 整列搬到空列：规范化后是同一个状态
+                  else
+                    local top = dst[dlen]
+                    legal = ISUP[top] and RANK[top] == r + 1
+                  end
+
+                  if legal then
+                    -- 新源列：截掉搬走的尾巴；露出的新顶若是背面则翻开
+                    local nslen = idx - 1
+                    local nsrc = {}
+                    for k = 1, nslen do nsrc[k] = src[k] end
+                    if nslen > 0 and not ISUP[nsrc[nslen]] then
+                      nsrc[nslen] = nsrc[nslen] + 1
+                    end
+
+                    -- 源列也可能因露出列尾而凑成一组（game.collectCompleteSets 扫所有列）
+                    local sgot = 0
+                    while completeSet(nsrc) do
+                      local nd = #nsrc
+                      for _ = 1, 13 do
+                        nsrc[nd] = nil
+                        nd = nd - 1
+                      end
+                      sgot = sgot + 1
+                      if nd > 0 and not ISUP[nsrc[nd]] then
+                        nsrc[nd] = nsrc[nd] + 1
+                      end
+                    end
+
+                    -- 新目标列：追加搬来的整段
+                    local ndst = {}
+                    for k = 1, dlen do ndst[k] = dst[k] end
+                    for k = idx, slen do ndst[dlen + k - idx + 1] = src[k] end
+
+                    -- 目标列凑成一组就收走；收完露出的新顶若是背面也翻开（可连锁）
+                    local got = sgot
+                    while completeSet(ndst) do
+                      local nd = #ndst
+                      for _ = 1, 13 do
+                        ndst[nd] = nil
+                        nd = nd - 1
+                      end
+                      got = got + 1
+                      if nd > 0 and not ISUP[ndst[nd]] then
+                        ndst[nd] = ndst[nd] + 1
+                      end
+                    end
+
+                    local nsets = sets + got
+                    if nsets >= const.FOUND_COUNT then
+                      self.result = "win"
+                      return self.result
+                    end
+
+                    local a1, b1 = colHash(nsrc)
+                    local a2, b2 = colHash(ndst)
+                    local nh1 = (h1 - ch1[c] - ch1[d] + a1 + a2) % P
+                    local nh2 = (h2 - ch2[c] - ch2[d] + b1 + b2) % P
+                    local key = packKey(nh1, nh2)
+
+                    if not seen[key] then
+                      seen[key] = true
+                      local nc = {}
+                      for i = 1, const.COLS do nc[i] = cols[i] end
+                      nc[c] = nsrc
+                      nc[d] = ndst
+                      stack[#stack + 1] = { cols = nc, h1 = nh1, h2 = nh2, sets = nsets }
+                    end
+                  end
                 end
               end
             end

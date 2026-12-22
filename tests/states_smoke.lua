@@ -505,12 +505,14 @@ local plSD = playing.new(ctxSD)
 plSD:enter()
 plSD.g = stallDeadGame()
 plSD:keypressed("h")
-check("stall 且能证明死局：按 H 不给候选（先落 undo 分支）",
-  plSD.hint ~= nil and plSD.hint.kind == "undo")
-check("搜索还没跑：先按未知处理（hint.dead 还是 false）", plSD.hint.dead == false)
-check("按 H 起了一个后台搜索任务", plSD.deadTask ~= nil)
+-- M29：还没证明死局之前，H 照常给合法候选（那一步是 quiet move，也可能是对的）
+check("还没证明死局：按 H 仍给合法候选", plSD.hint ~= nil and plSD.hint.kind == "move")
+check("同时起了一个后台搜索任务", plSD.deadTask ~= nil)
+check("结论没出来时不弹 dead/stall 警告（最多是候选计数）",
+  plSD:notice() == nil or plSD:notice().kind == "hint")
 plSD:update(0)                            -- M27：后台搜索分帧推进，小局面一帧就完
-check("搜完之后 hint.dead 亮起", plSD.hint.dead == true)
+check("搜完证明死局：H 的提示立刻升级成 undo/dead",
+  plSD.hint ~= nil and plSD.hint.kind == "undo" and plSD.hint.dead == true)
 check("对应提示条是 dead", plSD:notice() ~= nil and plSD:notice().kind == "dead")
 
 -- M27：搜索还在跑的那段时间 —— 提示条说 checking，而且 undo 提示不该按 3 秒过期
@@ -519,12 +521,13 @@ local ctxCK = makeCtx(2, 4247)
 ctxCK.settings.hintMode = "button"
 local plCK = playing.new(ctxCK)
 plCK:enter()
-plCK.g = stallDeadGame()
+plCK.g = stuckGame()                      -- 一点走法都没有 → H 走 undo 分支
 plCK:keypressed("h")
 plCK.deadTask = { step = function() return nil end }
 plCK.hint.dead = false
-check("搜索中：提示条是 checking",
-  plCK:notice() ~= nil and plCK:notice().text == text.notice_checking)
+check("stuck + 搜索中：提示条是中性 checking（不是 stall 警告）",
+  plCK:notice() ~= nil and plCK:notice().text == text.notice_checking
+  and plCK:notice().kind == "info")
 plCK:update(const.HINT_HOLD + 1)
 check("搜索中：undo 提示不按 HOLD 过期", plCK.hint ~= nil)
 
@@ -532,6 +535,36 @@ plCK.deadTask = { step = function() return "dead" end }
 plCK:update(0)
 check("完成后：hint.dead 亮起", plCK.hint ~= nil and plCK.hint.dead == true)
 check("完成后：提示条是 dead", plCK:notice() ~= nil and plCK:notice().kind == "dead")
+
+-- M28：预算用尽（unknown）后记住"这块牌桌已搜到顶" —— 再按 H 不必重等 20 秒
+-- ⚠ 复用 ctxCK/plCK：主 chunk 的 local 数已经贴着 Lua 5.1 的 200 上限，不能再加 local
+ctxCK = makeCtx(2, 4248)
+ctxCK.settings.hintMode = "button"
+plCK = playing.new(ctxCK)
+plCK:enter()
+plCK.g = stallDeadGame()
+plCK:keypressed("h")
+plCK.deadTask = { step = function() return "unknown" end }
+plCK:update(0)
+check("unknown/settled 之后记下已查过", plCK.deadExhausted == true and plCK.deadKind == nil)
+plCK:keypressed("h")
+check("再按 H 不会重开搜索任务", plCK.deadTask == nil)
+check("没证明就不报死局：仍给合法候选、底部只是候选计数",
+  plCK.hint ~= nil and plCK.hint.kind == "move"
+  and (plCK:notice() == nil or plCK:notice().kind == "hint"))
+
+-- M29：auto 模式在"有 quiet 候选、后台搜不出结论"时不显示任何 stall / checking；
+-- 只有 proven dead 才显示 dead 文案。
+plA2.g = stallDeadGame()
+plA2.hintKind  = "moves"
+plA2.deadKind  = nil
+plA2.deadTask  = { step = function() return nil end }
+plA2.deadExhausted = nil
+plA2.hintDirty = false
+check("auto：有候选但没进展时不弹 stall/警告", plA2:notice() == nil)
+plA2.deadKind = "dead"
+check("auto：只有 proven dead 才显示 dead",
+  plA2:notice() ~= nil and plA2:notice().kind == "dead")
 
 -- ===== 4c. 连按 H：在候选之间循环（M14）=====
 section("4c. 连按 H 在候选之间循环")
@@ -619,11 +652,11 @@ check("真走一步后高亮被清掉", plC.hint == nil)
 check("真走一步后候选列表作废", plC.hintListDirty == true and plC.g.moves == 1)
 
 plC:keypressed("h")
--- M27：走完那一步后 col1 空了 → 10 列不全非空，补不了牌；
--- 剩下的候选也都翻不了牌 → status 是 stall → 按 H 不再给候选循环，落进 undo 分支。
--- （「reverse 不计入循环」由后面 pingpongEscapeGame 那条覆盖）
-check("空列 + stall：按 H 不给候选，落 undo 分支",
-  plC.hint ~= nil and plC.hint.kind == "undo" and plC.hint.stall == true)
+-- M29：走完那一步后 col1 空了 → 还能补牌；剩下的候选只是一手 quiet move
+-- （9♠ 落到 10 上），不再是"stall 不给候选"——照常给合法候选（reverse 不算）。
+check("空列 + quiet 候选：按 H 仍给合法候选（不再报 stall）",
+  plC.hint ~= nil and plC.hint.kind == "move"
+  and plC.hint.total == 2 and plC.hint.move.reverse ~= true)
 
 -- 只有一条路时不显示 1 / 1（对玩家没有信息量）
 local ctxD = makeCtx(2, 4242)
@@ -1899,6 +1932,109 @@ rvNoCtx:keypressed("home")
 rvNoCtx:keypressed("right")
 local okNoCtx = pcall(rvNoCtx.update, rvNoCtx, 1 / 60)
 check("没有 ctx.keyDown 时 update 不报错也不翻页", okNoCtx and rvNoCtx.idx == 1)
+
+-- --- 16.8 按住 Z/U/Y 连续撤销/重做（M30）---
+local holdMod = require("src.holdrepeat")
+check("review 与 playing 共用同一条曲线（holdrepeat）",
+  reviewMod.repeatInterval(1.2) == holdMod.interval(1.2)
+  and reviewMod.repeatInterval(6) == holdMod.interval(6))
+
+local ctxU = makeCtx(4, 3030)
+local plU  = playing.new(ctxU)
+plU:enter()
+
+-- 垫 20 步可撤销历史（pushHistory 会清 redo，正好造干净的栈）
+for _ = 1, 20 do game.pushHistory(plU.g) end
+check("造出 20 步撤销栈", game.undoDepth(plU.g) == 20)
+
+plU:keypressed("z")
+check("Z 立刻撤一步", game.undoDepth(plU.g) == 19)
+check("按下后进入 hold（撤销方向）", plU.hold ~= nil and plU.hold.dir == -1)
+
+-- 没真的按住 → 下一帧清掉 hold，不再撤
+plU:update(1 / 60)
+check("没按住时 update 退出 hold、不重复", plU.hold == nil and game.undoDepth(plU.g) == 19)
+
+-- 按住不放：0.30s 之前不重复
+plU:keypressed("z")
+check("再按一次 Z → 18", game.undoDepth(plU.g) == 18 and plU.hold ~= nil)
+ctxU.held.z = true
+for _ = 1, 17 do plU:update(1 / 60) end          -- 0.283s，还差一点到 DELAY
+check("按住 0.28s 还没开始连撤", game.undoDepth(plU.g) == 18)
+for _ = 1, 2 do plU:update(1 / 60) end           -- 越过 0.30s
+check("越过 0.30s 后开始连续撤销", game.undoDepth(plU.g) == 17)
+
+-- 越按越快：后 0.5s 撤得不慢于前 0.5s
+plU:keypressed("z")                              -- 16
+plU.hold.t = 0
+for _ = 1, 20 do plU:update(1 / 60) end          -- 先到 ~0.33s
+local midD = game.undoDepth(plU.g)
+for _ = 1, 30 do plU:update(1 / 60) end
+local firstD = midD - game.undoDepth(plU.g)
+midD = game.undoDepth(plU.g)
+for _ = 1, 30 do plU:update(1 / 60) end
+local secondD = midD - game.undoDepth(plU.g)
+check("按住越久撤得越快（后 0.5s 不少于前 0.5s）", secondD >= firstD)
+check("两段确实都在撤", firstD >= 1 and secondD >= 1)
+
+-- 单帧上限：窗口拖了一下（dt 很大）也不会瞬移半局
+local beforeJump = game.undoDepth(plU.g)
+plU:update(5)
+check("一帧最多连撤 6 步", beforeJump - game.undoDepth(plU.g) <= 6
+  and beforeJump - game.undoDepth(plU.g) >= 1)
+
+-- 撤到底就停住，不越界
+for _ = 1, 300 do plU:update(1 / 60) end
+plU:update(10)
+check("撤到底停在 0", game.undoDepth(plU.g) == 0)
+check("到底后不攒步数（acc 清零）", plU.hold ~= nil and plU.hold.acc == 0)
+ctxU.held.z = false
+plU:update(1 / 60)
+check("松开 Z → 退出 hold", plU.hold == nil)
+
+-- 重做：同样按住越做越快，到顶停住
+check("撤空后重做栈有 20 步", game.redoDepth(plU.g) == 20)
+plU:keypressed("y")
+check("Y 立刻重做一步", game.redoDepth(plU.g) == 19
+  and plU.hold ~= nil and plU.hold.dir == 1)
+ctxU.held.y = true
+for _ = 1, 60 do plU:update(1 / 60) end
+check("按住 Y 连续重做", game.redoDepth(plU.g) < 19)
+for _ = 1, 600 do plU:update(1 / 60) end
+check("重做到底停在 0", game.redoDepth(plU.g) == 0)
+check("重做到底后撤销栈正好 20 步", game.undoDepth(plU.g) == 20)
+ctxU.held.y = false
+plU:update(1 / 60)
+check("松开 Y → 退出 hold", plU.hold == nil)
+
+-- U 是撤销别名，同样能按住连撤
+plU:keypressed("u")
+check("U 立刻撤销并进入 hold", game.undoDepth(plU.g) == 19
+  and plU.hold ~= nil and plU.hold.dir == -1)
+ctxU.held.u = true
+for _ = 1, 60 do plU:update(1 / 60) end
+check("按住 U 连续撤销", game.undoDepth(plU.g) < 19)
+ctxU.held.u = false
+plU:update(1 / 60)
+check("松开 U → 退出 hold", plU.hold == nil)
+
+-- 其它按键 / 鼠标按下都会中断按住
+plU:keypressed("z")
+check("再按 Z 进入 hold", plU.hold ~= nil)
+plU:keypressed("f1")
+check("按其它键取消 hold", plU.hold == nil)
+plU:keypressed("z")
+check("再按 Z 又进入 hold", plU.hold ~= nil)
+plU:mousepressed(8, 8, 1)
+check("鼠标按下取消 hold", plU.hold == nil)
+
+-- 没注入 ctx.keyDown 时不报错，也不会继续撤
+local oldKD = ctxU.keyDown
+ctxU.keyDown = nil
+plU:keypressed("z")
+local okPlayNoCtx = pcall(plU.update, plU, 1 / 60)
+check("没 ctx.keyDown 时 playing:update 不报错", okPlayNoCtx and plU.hold == nil)
+ctxU.keyDown = oldKD
 end
 
 testM23()

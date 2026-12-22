@@ -18,19 +18,27 @@ primitives, so the whole game is code plus one font.
 - **1, 2 or 4 suits** — the classic difficulty ladder.
 - **Click or drag** — select a run and click a column, or drag it and drop it.
 - **Undo and redo** — take back up to 100 moves and put them back again; a
-  rejected move never enters the stack.
+  rejected move never enters the stack. Hold `Z` (`U`) or `Y` down to repeat:
+  the longer you hold, the faster it goes, up to a cap.
 - **Replay** — press `V` while playing, or *Review* on the win screen, to step
   through the whole deal from the opening move by move. Hold an arrow key down to
   keep stepping; the longer you hold, the faster it goes.
 - **Saved deals** — when a deal ends (a win, or a *New deal*), the game offers to
   keep a replay. Saved deals live on the main menu and open in the same review
   screen. The newest 20 are kept, and each row ends with that deal's seed.
-- **Hints** — auto mode speaks up when nothing moves; button mode waits for `H`.
-  Press `H` again to walk through every candidate. When the stock is empty
-  and the deal is provably unwinnable, the bottom bar says so outright
-  instead of suggesting a back-and-forth shuffle. A big endgame can need
-  tens of thousands of states to prove; the bar shows a `checking...` line
-  while that runs in the background, so the window never freezes.
+- **Hints** — auto mode speaks up only when it has something certain to say:
+  no move exists, a deal from the stock is available, or the deal is provably
+  unwinnable. Button mode waits for `H`; press it again to walk through every
+  candidate. Quiet moves (ones that don't turn or complete a card right away)
+  are still offered, because they can set up a run.
+
+  When the stock is empty, a background search (an exhaustive DFS over the
+  closed endgame) tries to prove the deal unwinnable. The bottom bar says
+  `this deal cannot be won` only after that proof; running out of budget, or
+  finding a winning line instead, shows no verdict. Large endgames can need
+  hundreds of thousands of states; the search runs in slices across frames so
+  the window never freezes, and a stuck position shows a neutral `checking...`
+  line while it is still being checked.
 - **Seeds** — every deal has a 10-digit seed. Copy it from the Esc, Resign or win
   panel, paste it on the seed screen, and the same 104 cards come back.
 - **Stats** — Microsoft scoring (500 to start, −1 per move, +100 per run), with
@@ -95,14 +103,18 @@ you have kept a finished deal, *Saved deals* appears as well.
 | --- | --- |
 | Click / drag | move a run |
 | Click *Resign* (top right) | open the resign panel: restart this deal / new deal / keep playing |
-| `Z`, `Ctrl+Z`, `U` | undo |
-| `Y`, `Ctrl+Y` | redo (put the undone move back) |
+| `Z`, `Ctrl+Z`, `U` | undo (hold to repeat, accelerating) |
+| `Y`, `Ctrl+Y` | redo (put the undone move back; hold to repeat) |
 | `V` | review this deal, move by move |
 | `H` | hint; press again for the next candidate |
 | `Esc` | deselect; with nothing selected, asks before leaving the table |
 | `R` | redeal — a fresh seed, not the same deal |
 | `D` | print the board to the terminal |
 | `F1` | debug overlay |
+
+Holding `Z` / `U` or `Y` repeats undo and redo: after a short delay it
+accelerates and caps at about 22 steps per second; releasing stops. Both use
+the same hold-to-repeat curve as review stepping.
 
 **Seed screen** — `0`–`9` type, `V` paste (`Cmd+V` / `Ctrl+V` work too),
 `Backspace` delete a digit, `Delete` clear, `Enter` deal, `Esc` back.
@@ -193,7 +205,8 @@ src/
   game.lua          tableau, stock, foundations, undo/redo, move log
   layout.lua        virtual coordinates and hit testing
   hint.lua          candidate scan and ranking
-  deadend.lua       exhaustive dead-end check for closed endgames
+  holdrepeat.lua    hold-to-repeat curve (review stepping and undo/redo)
+  deadend.lua       exhaustive dead-end proof for closed endgames (DFS + hashing)
   seed.lua          seed range, formatting, paste parsing
   persist.lua       settings encoding and decoding
   savegame.lua      the autosave of the current deal
@@ -212,7 +225,7 @@ assets/fonts/       DejaVu Sans (under its own licence)
 
 ## Tests
 
-Thirteen scripts, 1289 assertions, no framework:
+Thirteen scripts, 1334 assertions, no framework:
 
 ```sh
 for f in tests/*_smoke.lua; do lua "$f"; done

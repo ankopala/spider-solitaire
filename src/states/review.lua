@@ -10,6 +10,7 @@
 
 local const  = require("const")
 local game   = require("src.game")
+local holdrepeat = require("src.holdrepeat")   -- M25：按住连发曲线（和 M30 撤销/重做共用）
 local render = require("src.render")
 local text   = require("src.text")
 local ui     = require("src.ui")
@@ -26,27 +27,12 @@ local STEP_Y       = 676
 
 -- ===== 按住方向键连续翻页（M25）=====
 --
--- 【为什么需要轮询】LÖVE 的 keypressed 默认只发一次（setKeyRepeat 没开），
---   所以"按住不放"以前等于"只翻一格"。要看"现在还按着吗"只能在 update 里问。
---
--- 【速度形状】越按越快，但有个封顶：
---     t <= HOLD_DELAY        第一次重复要等 HOLD_DELAY（和常见键盘的 repeat delay 一个量级）
---     t >  HOLD_DELAY        间隔 = HOLD_FAST + (HOLD_DELAY - HOLD_FAST) * e^(-(t-DELAY)/TAU)
---   指数衰减看着比线性加速更像"按住就滑走了"，两秒左右到顶，约 22 步/秒。
---
--- ⚠ 状态层不许碰 love：按键状态从 ctx.keyDown 注入（main.lua 里是 love.keyboard.isDown）。
---   没注入时 update 直接当"没按住" —— 终端测试不需要 mock 整个 love。
-local HOLD_DELAY    = 0.30      -- 按住多久才开始连续翻
-local HOLD_FAST     = 0.045     -- 最快间隔：再快就只是整屏乱闪，读不出任何一步
-local HOLD_TAU      = 0.85      -- 指数衰减的时间常数，越大加速越慢（实测 0.60 时 1.7s 就到顶）
-local HOLD_MAX_JUMP = 6         -- 一帧最多翻几步：卡了一帧也不会瞬移半局
-
--- 按住 t 秒之后，下次翻页还要等多久。t <= HOLD_DELAY 时取 HOLD_DELAY，
--- 曲线在这里接上（连续，不会先慢后快跳一下）。
+-- 曲线、延迟、封顶都收在 src/holdrepeat.lua（M30 起撤销/重做也共用同一套）。
+-- 这一屏只负责：方向键按下时记一个 hold，每帧问 ctx.keyDown 是否还按着，
+-- 到了就调用 self:step(dir)。
+-- ⚠ 状态层不许碰 love：没注入 ctx.keyDown 时 update 什么都不做。
 function M.repeatInterval(t)
-  if t <= HOLD_DELAY then return HOLD_DELAY end
-  local k = math.exp(-(t - HOLD_DELAY) / HOLD_TAU)
-  return HOLD_FAST + (HOLD_DELAY - HOLD_FAST) * k
+  return holdrepeat.interval(t)
 end
 
 function M.new(ctx)
@@ -151,31 +137,15 @@ function M.new(ctx)
     if not kd then return end           -- 没注入（终端测试）：不装作按住了
 
     -- 同时认别名键（a / d），否则用 a 进入、按 left 继续时会立刻被判成松手
-    local key = (h.dir < 0) and "left"  or "right"
-    local alt = (h.dir < 0) and "a"     or "d"
-    if not (kd(key) or kd(alt)) then
-      self.hold = nil                   -- 松手：等下一次 keypressed 重新计时
-      return
-    end
+    local key = (h.dir < 0) and "left" or "right"
+    local alt = (h.dir < 0) and "a"    or "d"
+    local down = kd(key) or kd(alt)
 
-    h.t   = h.t + dt
-    h.acc = h.acc + dt
-    if h.t < HOLD_DELAY then return end
-
-    local every = M.repeatInterval(h.t)
-    local moved = 0
-
-    while h.acc >= every and moved < HOLD_MAX_JUMP do
-      h.acc = h.acc - every
+    self.hold = holdrepeat.advance(h, dt, down, function()
       local before = self.idx
       self:step(h.dir)
-      moved = moved + 1
-
-      if self.idx == before then
-        h.acc = 0                       -- 已经在头/尾：别攒着，回头按另一边时要立刻响应
-        break
-      end
-    end
+      return self.idx ~= before
+    end)
   end
 
   -- 当前这一步发生了什么（"从哪搬到哪" / "补了一轮" / "开局"）

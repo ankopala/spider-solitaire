@@ -613,17 +613,14 @@ function M.drawNotice(notice)
   love.graphics.rectangle("fill", x - 16, y - 6, w + 32, h + 12, 9, 9)
 
   -- stuck 用功能色描边并轻微呼吸（这是个"要你动手"的信号）；
-  -- stall 也用暖色，但呼吸更浅更慢 —— 它是"没新信息了"，不是"没路了"；
   -- dead（M26）是证明过的死局：比 stuck 再重一档，呼吸更快、颜色更实；
-  -- deal 只是提示还能做什么，安静地描一道灰边就够。
+  -- deal / checking 只是在说信息，安静地描一道灰边就够。
+  -- （M29 删掉了旧的 stall 警告：它只是 1-ply 静态判断，不能当判决。）
   if notice.kind == "dead" then
     local k = 0.62 + 0.32 * math.sin((notice.clock or 0) * 2.6)
     setColorA(const.COLOR_REJECT, k)
   elseif notice.kind == "stuck" then
     local k = 0.55 + 0.28 * math.sin((notice.clock or 0) * 2.2)
-    setColorA(const.COLOR_REJECT, k)
-  elseif notice.kind == "stall" then
-    local k = 0.50 + 0.14 * math.sin((notice.clock or 0) * 1.5)
     setColorA(const.COLOR_REJECT, k)
   else
     setColor(const.COLOR_SLOT_LINE)
